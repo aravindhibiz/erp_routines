@@ -1,0 +1,142 @@
+Process-wise impact of existing WO routines is below, with what old tables are touched and how they are affected.
+
+1. Create WO process  
+File: 1.create_wo.sql
+
+- Work_Order__c: Insert new WO header, then update formatted WO number. See 1.create_wo.sql, 1.create_wo.sql.
+- Division__c: Read for division validation. See 1.create_wo.sql.
+- Item__c: Read to validate parent item and division match. See 1.create_wo.sql.
+- Project__c: Read to validate project and division match. See 1.create_wo.sql.
+- Site__c: Optional read validation for site/division match. See 1.create_wo.sql.
+
+How affected:
+- This process creates the WO master row and initializes planning quantities/status; no inventory/finance movement yet.
+
+2. Extract WO Components process  
+File: 2.extract_wo_component.sql
+
+- Work_Order_Components__c: Insert component lines (from rework logic or BOM explosion). See 2.extract_wo_component.sql, 2.extract_wo_component.sql.
+- Work_Order__c: Update header metadata/status timestamps. See 2.extract_wo_component.sql, 2.extract_wo_component.sql, 2.extract_wo_component.sql.
+- Item__c: Read for parent/component validation and activity checks. See 2.extract_wo_component.sql, 2.extract_wo_component.sql.
+- BOM__C: Read to explode BOM into WO components. See 2.extract_wo_component.sql.
+- Work_Order_Components__c: Read first for idempotency (already extracted check). See 2.extract_wo_component.sql.
+
+How affected:
+- Creates component demand records for WO and sets up required/remaining component quantities used later by issue.
+
+3. Extract WO Operations process  
+File: 3.extract_wo_operation.sql
+
+- Work_Order_Operation__C: Insert operation rows derived from routing. See 3.extract_wo_operation.sql.
+- Work_Order__C: Update header status/timestamps (allocation flow). See 3.extract_wo_operation.sql, 3.extract_wo_operation.sql.
+- Item__C: Read parent item validation/activity. See 3.extract_wo_operation.sql.
+- Routing__C: Read active/effective routing. See 3.extract_wo_operation.sql.
+- Routing_Operation__C: Read operation definitions for routing. See 3.extract_wo_operation.sql, 3.extract_wo_operation.sql.
+- Work_Center__C: Read work center details via join. See 3.extract_wo_operation.sql.
+- Work_Order_Operation__C: Read first for idempotency check. See 3.extract_wo_operation.sql.
+
+How affected:
+- Builds execution steps for WO (operation sequence/hours/work center), enabling labor booking and operation progress tracking.
+
+4. Generate WO Picklist process  
+File: 4.generate_wo_picklist.sql
+
+- Picklist_Header__C: Insert picklist header per WO. See 4.generate_wo_picklist.sql.
+- Picklist_Line__C: Insert picklist issue/shortage lines. See 4.generate_wo_picklist.sql, 4.generate_wo_picklist.sql.
+- Work_Order__C: Update WO status after picklist generation. See 4.generate_wo_picklist.sql.
+- Work_Order_Components__C: Read extracted components. See 4.generate_wo_picklist.sql, 4.generate_wo_picklist.sql.
+- Inventory_Item_By_Location__C: Read available stock for allocation logic. See 4.generate_wo_picklist.sql.
+- Item__C: Read item controls/activity attributes. See 4.generate_wo_picklist.sql.
+- Division__C: Read division validity/activity. See 4.generate_wo_picklist.sql.
+- Work_Order_Operation__C: Read default work center. See 4.generate_wo_picklist.sql.
+- Picklist_Header__C: Read to block duplicate picklists. See 4.generate_wo_picklist.sql.
+
+How affected:
+- Generates warehouse execution docs (picklist header/lines), and advances WO readiness status.
+
+5. WO Issue process  
+File: 5.wo_issue_2.sql
+
+- Inventory_Item_By_Location__C: Update on-hand down for issued material (serial/non-serial paths). See 5.wo_issue_2.sql, 5.wo_issue_2.sql.
+- Item_Project__C: Merge to reduce project-level inventory/cost balances. See 5.wo_issue_2.sql.
+- Work_Order_Issue__C: Insert issue transaction header. See 5.wo_issue_2.sql.
+- Work_Order_Component_Detail__C: Insert issue detail rows. See 5.wo_issue_2.sql, 5.wo_issue_2.sql.
+- Work_Order_Components__C: Update issued/remaining quantities and component statuses. See 5.wo_issue_2.sql.
+- Cost_Transactions__C: Insert cost movement entries for issue. See 5.wo_issue_2.sql.
+- GL_Transactions__C: Insert accounting entries for issue. See 5.wo_issue_2.sql.
+- Division__C, Ledger_Mapping__C, GL_Period__C: Read for company, account mapping, fiscal period. See 5.wo_issue_2.sql, 5.wo_issue_2.sql, 5.wo_issue_2.sql.
+- Item__C, Location_ID__C: Read for item controls and location validation. See 5.wo_issue_2.sql, 5.wo_issue_2.sql.
+
+How affected:
+- This is the main material-consumption step: physical stock decreases, WO component consumption increases, and cost/GL postings are created.
+
+6. Time and Quantity Booking process  
+File: 6.time_and_quantity_booking.sql
+
+- Work_Order_Operation__C: Update cumulative setup/run hours and operation progress/status. See 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql.
+- Work_Order_Operation_Actual__C: Update existing or insert actual booking row (operation/date/operator). See 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql.
+- Work_Order__C: Update WO summary/progress fields. See 6.time_and_quantity_booking.sql.
+- Cost_Transactions__C: Insert labor/operation cost transaction. See 6.time_and_quantity_booking.sql.
+- GL_Transactions__C: Insert debit/credit GL lines. See 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql.
+- Manufacturing_User__C, Division__C, Ledger_Mapping__C, GL_Period__C, Item_STD__C: Read for validations and costing basis. See 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql, 6.time_and_quantity_booking.sql.
+
+How affected:
+- Books labor/operation execution against WO, updates operation actuals/progress, and records cost + GL effect.
+
+7. WO Receipt process  
+File: 7.wo_receipt.sql
+
+- Inventory_Item_By_Location__C: Update existing or insert new inventory at receipt location (finished goods increase). See 7.wo_receipt.sql, 7.wo_receipt.sql.
+- Item_Project__C: Update existing or insert project inventory rollup. See 7.wo_receipt.sql, 7.wo_receipt.sql.
+- Work_Order__C: Update WO header completion/receipt fields. See 7.wo_receipt.sql.
+- Work_Order_Operation__C: Update operation completion states. See 7.wo_receipt.sql.
+- Cost_Transactions__C: Insert receipt cost entry. See 7.wo_receipt.sql.
+- GL_Transactions__C: Insert accounting lines for receipt. See 7.wo_receipt.sql, 7.wo_receipt.sql.
+- Division__C, Ledger_Mapping__C, GL_Period__C: Read for company/accounts/period. See 7.wo_receipt.sql, 7.wo_receipt.sql, 7.wo_receipt.sql.
+
+How affected:
+- Converts WIP into finished inventory, updates WO completion, and posts financial receipt accounting.
+
+8. Time and Quantity Booking Reversal process  
+File: R_time_and_quantity_booking_reversal.sql
+
+- Work_Order_Operation__C: Update hours/progress rollback. See R_time_and_quantity_booking_reversal.sql, R_time_and_quantity_booking_reversal.sql, R_time_and_quantity_booking_reversal.sql.
+- Work_Order_Operation_Actual__C: Update actual booking reversal/quantities. See R_time_and_quantity_booking_reversal.sql.
+- Work_Order__C: Update summary timestamp/status after rollback. See R_time_and_quantity_booking_reversal.sql.
+- Cost_Transactions__C, GL_Transactions__C: Insert reversal cost/GL entries. See R_time_and_quantity_booking_reversal.sql, R_time_and_quantity_booking_reversal.sql, R_time_and_quantity_booking_reversal.sql.
+
+How affected:
+- Reverses labor booking impact from operations, with opposite financial postings and reduced booked hours/qty.
+
+9. WO Issue Reversal process  
+File: R_wo_issue_reversal.sql
+
+- Inventory_Item_By_Location__C: Update inventory back up (material returned). See R_wo_issue_reversal.sql, R_wo_issue_reversal.sql.
+- Item_Project__C: Merge to add inventory/cost back at project level. See R_wo_issue_reversal.sql.
+- Work_Order_Components__C: Update issued/remaining/status rollback. See R_wo_issue_reversal.sql.
+- Work_Order_Component_Detail__C: Update reversal flags/links/status. See R_wo_issue_reversal.sql, R_wo_issue_reversal.sql.
+- Work_Order_Issue__C: Update issue rows as reversed. See R_wo_issue_reversal.sql.
+- Cost_Transactions__C, GL_Transactions__C: Insert reversal financial entries. See R_wo_issue_reversal.sql, R_wo_issue_reversal.sql.
+
+How affected:
+- Undoes material issue physically and financially, and restores component demand status on WO.
+
+10. WO Receipt Reversal process  
+File: R_wo_receipt_reversal.sql
+
+- Inventory_Item_By_Location__C: Update to remove previously received finished qty. See R_wo_receipt_reversal.sql.
+- Item_Project__C: Update to reduce project-level inventory from reversed receipt. See R_wo_receipt_reversal.sql.
+- Work_Order__C: Update header to roll back receipt/completion state. See R_wo_receipt_reversal.sql.
+- Work_Order_Operation__C: Update operation quantities/status back. See R_wo_receipt_reversal.sql.
+- Cost_Transactions__C, GL_Transactions__C: Insert reversal accounting/cost entries. See R_wo_receipt_reversal.sql, R_wo_receipt_reversal.sql, R_wo_receipt_reversal.sql.
+
+How affected:
+- Backs out finished-goods receipt and reverses corresponding accounting entries.
+
+11. Helper GET routines (read-only impact)
+- get_wo_details.sql: Reads Work_Order__C only. See get_wo_details.sql.
+- get_wo_component.sql: Reads Work_Order_Components__C only. See get_wo_component.sql.
+- get_location.sql: Reads Division__C, Location_ID__C, Inventory_Item_By_Location__C. See get_location.sql, get_location.sql, get_location.sql.
+
+One important observation:
+- The WO issue and picklist flows repeatedly reference Location_ID__C (for example 5.wo_issue_2.sql). If your canonical master object is Location__C instead, this is a key old-table dependency/mismatch to review.
