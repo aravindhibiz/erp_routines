@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.WORK_ORDER_RECEIPT("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_LOCATION_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" TIMESTAMP_NTZ(9), "P_QTY_TO_ACCEPT" NUMBER(16,6), "P_LOT_NO" VARCHAR DEFAULT null, "P_LOT_EXPIRATION_DATE" TIMESTAMP_NTZ(9) DEFAULT null, "P_SERIAL_NO" VARCHAR DEFAULT null, "P_OVER_RECEIPT_ALLOWED" BOOLEAN DEFAULT FALSE)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.WORK_ORDER_RECEIPT("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_LOCATION_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_QTY_TO_ACCEPT" NUMBER(16,6), "P_LOT_NO" VARCHAR DEFAULT null, "P_LOT_EXPIRATION_DATE" DATE DEFAULT null, "P_SERIAL_NO" VARCHAR DEFAULT null, "P_OVER_RECEIPT_ALLOWED" BOOLEAN DEFAULT FALSE)
 RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -18,6 +18,8 @@ DECLARE
     V_DIVISION_ID           VARCHAR;
     V_COMPANY_ID            VARCHAR;
     V_LOCATION_ID           VARCHAR;
+    V_WO_NAME               VARCHAR;
+    V_SITE_ID               VARCHAR;
     
     -- Operation fields
     V_OP_ACTIVE             BOOLEAN;
@@ -43,6 +45,15 @@ DECLARE
 
     -- Outside-operation check
     V_HAS_OUTSIDE_OPS       BOOLEAN DEFAULT FALSE;
+
+    -- Cost method / costing variables
+    V_COST_METHOD           VARCHAR;
+    V_STD_COST              NUMBER(18,6);
+    V_IP_CURRENT_AVG_COST   NUMBER(18,6);
+    V_IP_CURRENT_TOTAL_COST NUMBER(18,5);
+    V_IP_CURRENT_QTY        NUMBER(18,6);
+    V_IP_NEW_TOTAL_COST     NUMBER(18,5);
+    V_IP_NEW_AVG_COST       NUMBER(18,6);
 
     -- Timestamps
     V_CURRENT_TS            TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ;
@@ -81,8 +92,10 @@ BEGIN
         v_wo_project_id := V_PARSED_JSON[''data''][''project_id__c'']::VARCHAR;
         v_parent_item := V_PARSED_JSON[''data''][''parent_item'']::VARCHAR;
         v_wo_total_cost := V_PARSED_JSON[''data''][''wo_total_cost'']::NUMBER;
-        v_wo_closed := V_PARSED_JSON[''data''][''wo_closed'']::BOOLEAN;
+        v_wo_closed   := V_PARSED_JSON[''data''][''wo_closed'']::BOOLEAN;
         v_division_id := V_PARSED_JSON[''data''][''division_id'']::VARCHAR;
+        v_wo_name     := V_PARSED_JSON[''data''][''work_order_name'']::VARCHAR;
+        v_site_id     := V_PARSED_JSON[''data''][''site_id'']::VARCHAR;
     ELSE
         ROLLBACK;
         RETURN COALESCE(V_MESSAGE,''ERROR: Work Order does not exist'');
@@ -113,8 +126,8 @@ BEGIN
         RETURN COALESCE(V_MESSAGE,''ERROR: Invalid To Location'');
     END IF;
     
-    SELECT company_id__c
-      INTO :v_company_id
+    SELECT company_id__c, cost_method__c
+      INTO :v_company_id, :v_cost_method
       FROM division__c
      WHERE Id = :v_division_id;
      
@@ -243,6 +256,8 @@ BEGIN
     -- =========================================================================
     -- STEP 3: Update Inventory Item by Location (upsert)
     -- =========================================================================
+    BEGIN TRANSACTION;
+
     BEGIN
         SELECT ID
         INTO   :V_INV_RECORD_ID
@@ -305,9 +320,96 @@ BEGIN
 
     END IF;
 
+    -- Ensure V_INV_RECORD_ID is populated (covers the new-insert path)
+    SELECT ID INTO :V_INV_RECORD_ID
+    FROM INVENTORY_ITEM_BY_LOCATION__C
+    WHERE DIVISION__C = :v_division_id
+      AND ITEM_NO__C  = :V_INVENTORY_ITEM
+      AND LOCATION__C = :V_LOCATION_ID
+      AND NVL(LOT_NO__C,    ''N/A'') = NVL(:P_LOT_NO,    ''N/A'')
+      AND NVL(SERIAL_NO__C, ''N/A'') = NVL(:P_SERIAL_NO, ''N/A'')
+      AND NVL(PROJECT__C,   ''N/A'') = NVL(:v_wo_project_id, ''N/A'')
+      AND ISDELETED = FALSE
+    LIMIT 1;
+
     -- =========================================================================
-    -- STEP 3B (NEW): ITEM PROJECT — increment on-hand for received item
-    -- Receipt adds finished goods into inventory, so quantity change is positive.
+    -- STEP 3B (NEW): Resolve Unit Cost from Division Cost Method
+    --          Standard Cost → ITEM_STD__C.STANDARD_TOTAL_COST__C (active)
+    --          Weighted Avg  → ITEM_PROJECT__C.AVERAGE_COST__C
+    -- =========================================================================
+    IF (V_COST_METHOD = ''Standard Cost'') THEN
+
+        BEGIN
+            SELECT STANDARD_TOTAL_COST__C
+              INTO :V_UNIT_COST
+              FROM ITEM_STD__C
+             WHERE ITEM_ID__C   = :V_INVENTORY_ITEM
+               AND IS_ACTIVE__C = TRUE
+               AND ISDELETED    = FALSE
+             LIMIT 1;
+        EXCEPTION
+            WHEN OTHER THEN
+                V_UNIT_COST := NULL;
+        END;
+
+        IF (V_UNIT_COST IS NULL) THEN
+            ROLLBACK;
+            RETURN OBJECT_CONSTRUCT(
+                ''status'',            ''ERROR'',
+                ''message'',           ''No active standard cost found for item.'',
+                ''work_order_number'', :P_WORK_ORDER_IDENTIFIER,
+                ''item_id'',           :V_INVENTORY_ITEM
+            );
+        END IF;
+
+    ELSE  -- Weighted Average
+
+        BEGIN
+            SELECT NVL(AVERAGE_COST__C, 0),
+                   NVL(TOTAL_COST_VALUE__C, 0),
+                   NVL(ONHAND_QUANTITY__C, 0)
+              INTO :V_IP_CURRENT_AVG_COST,
+                   :V_IP_CURRENT_TOTAL_COST,
+                   :V_IP_CURRENT_QTY
+              FROM ITEM_PROJECT__C
+             WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
+               AND ITEM__C    = :V_INVENTORY_ITEM
+               AND ISDELETED  = FALSE
+             LIMIT 1;
+        EXCEPTION
+            WHEN OTHER THEN
+                V_IP_CURRENT_AVG_COST   := 0;
+                V_IP_CURRENT_TOTAL_COST := 0;
+                V_IP_CURRENT_QTY        := 0;
+        END;
+
+        -- For receipt under weighted avg, use WO total cost / qty
+        -- to derive the unit cost being added to inventory
+        IF (NVL(V_QTY_ACCEPTED, 0) = 0) THEN
+            IF (V_NEW_QTY_REQUIRED > 0) THEN
+                V_UNIT_COST := NVL(V_WO_TOTAL_COST, 0) / V_NEW_QTY_REQUIRED;
+            ELSE
+                ROLLBACK;
+                RETURN OBJECT_CONSTRUCT(
+                    ''status'',            ''ERROR'',
+                    ''message'',           ''Cannot determine unit cost – required quantity is zero.'',
+                    ''work_order_number'', :P_WORK_ORDER_IDENTIFIER
+                );
+            END IF;
+        ELSE
+            V_UNIT_COST := NVL(V_WO_TOTAL_COST, 0) / V_QTY_ACCEPTED;
+        END IF;
+
+    END IF;
+
+    V_EXTENDED_COST := V_UNIT_COST * P_QTY_TO_ACCEPT;
+    V_DEBIT_AMOUNT  := V_EXTENDED_COST;
+    V_CREDIT_AMOUNT := V_EXTENDED_COST;
+
+    -- =========================================================================
+    -- STEP 3C: ITEM PROJECT — increment on-hand and update cost balances
+    --          Standard Cost → increment qty and total cost; avg unchanged
+    --          Weighted Avg  → increment qty, total cost; recalculate avg
     -- =========================================================================
     SELECT COUNT(*)
     INTO :V_ITEM_PROJECT_EXISTS
@@ -317,18 +419,52 @@ BEGIN
       AND ISDELETED  = FALSE;
 
     IF (V_ITEM_PROJECT_EXISTS > 0) THEN
-        UPDATE ITEM_PROJECT__C
-        SET ONHAND_QUANTITY__C = NVL(ONHAND_QUANTITY__C, 0) + :P_QTY_TO_ACCEPT,
-            LASTMODIFIEDDATE   = :V_CURRENT_TS,
-            LASTMODIFIEDBYID   = ''SYSTEM''
-        WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
-          AND ITEM__C    = :V_INVENTORY_ITEM
-          AND ISDELETED  = FALSE;
+
+        IF (V_COST_METHOD = ''Standard Cost'') THEN
+            UPDATE ITEM_PROJECT__C
+            SET ONHAND_QUANTITY__C  = NVL(ONHAND_QUANTITY__C, 0) + :P_QTY_TO_ACCEPT,
+                TOTAL_COST_VALUE__C = NVL(TOTAL_COST_VALUE__C, 0) + :V_EXTENDED_COST,
+                LAST_RECEIPT_COST__C = :V_UNIT_COST,
+                LAST_COST_UPDATE__C = :V_CURRENT_TS,
+                LASTMODIFIEDDATE    = :V_CURRENT_TS,
+                LASTMODIFIEDBYID    = ''SYSTEM''
+            WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
+              AND ITEM__C    = :V_INVENTORY_ITEM
+              AND ISDELETED  = FALSE;
+
+        ELSE  -- Weighted Average
+
+            V_IP_NEW_TOTAL_COST := NVL(V_IP_CURRENT_TOTAL_COST, 0) + :V_EXTENDED_COST;
+
+            -- New avg = (old_total + receipt_cost) / (old_qty + receipt_qty)
+            IF (NVL(V_IP_CURRENT_QTY, 0) + :P_QTY_TO_ACCEPT > 0) THEN
+                V_IP_NEW_AVG_COST := V_IP_NEW_TOTAL_COST
+                    / (NVL(V_IP_CURRENT_QTY, 0) + :P_QTY_TO_ACCEPT);
+            ELSE
+                V_IP_NEW_AVG_COST := 0;
+            END IF;
+
+            UPDATE ITEM_PROJECT__C
+            SET ONHAND_QUANTITY__C  = NVL(ONHAND_QUANTITY__C, 0) + :P_QTY_TO_ACCEPT,
+                TOTAL_COST_VALUE__C = :V_IP_NEW_TOTAL_COST,
+                AVERAGE_COST__C     = :V_IP_NEW_AVG_COST,
+                LAST_RECEIPT_COST__C = :V_UNIT_COST,
+                LAST_COST_UPDATE__C = :V_CURRENT_TS,
+                LASTMODIFIEDDATE    = :V_CURRENT_TS,
+                LASTMODIFIEDBYID    = ''SYSTEM''
+            WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
+              AND ITEM__C    = :V_INVENTORY_ITEM
+              AND ISDELETED  = FALSE;
+
+        END IF;
+
     ELSE
         INSERT INTO ITEM_PROJECT__C (
             ISDELETED, NAME, CREATEDDATE, CREATEDBYID,
             LASTMODIFIEDDATE, LASTMODIFIEDBYID, SYSTEMMODSTAMP,
             ITEM__C, PROJECT__C, ONHAND_QUANTITY__C,
+            TOTAL_COST_VALUE__C, AVERAGE_COST__C,
+            LAST_RECEIPT_COST__C, LAST_COST_UPDATE__C,
             SALESFORCE_RECORD_ID
         ) SELECT
             FALSE,
@@ -336,30 +472,10 @@ BEGIN
             :V_CURRENT_TS, ''SYSTEM'',
             :V_CURRENT_TS, ''SYSTEM'', :V_CURRENT_TS,
             :V_INVENTORY_ITEM, :V_EFFECTIVE_PROJECT_ID, :P_QTY_TO_ACCEPT,
+            :V_EXTENDED_COST, :V_UNIT_COST,
+            :V_UNIT_COST, :V_CURRENT_TS,
             NULL;
     END IF;
-
-    -- =========================================================================
-    -- STEP 4: Determine Unit Cost
-    -- =========================================================================
-    IF (NVL(V_QTY_ACCEPTED, 0) = 0) THEN
-        IF (V_NEW_QTY_REQUIRED > 0) THEN
-            V_UNIT_COST := NVL(V_WO_TOTAL_COST, 0) / V_NEW_QTY_REQUIRED;
-        ELSE
-            ROLLBACK;
-            RETURN OBJECT_CONSTRUCT(
-                ''status'',            ''ERROR'',
-                ''message'',           ''Cannot determine unit cost – required quantity is zero.'',
-                ''work_order_number'', :P_WORK_ORDER_IDENTIFIER
-            );
-        END IF;
-    ELSE
-        V_UNIT_COST := NVL(V_WO_TOTAL_COST, 0) / V_QTY_ACCEPTED;
-    END IF;
-
-    V_EXTENDED_COST := V_UNIT_COST * P_QTY_TO_ACCEPT;
-    V_DEBIT_AMOUNT  := V_EXTENDED_COST;
-    V_CREDIT_AMOUNT := V_EXTENDED_COST;
 
     -- =========================================================================
     -- STEP 5A: Resolve Ledger Mapping for WORCPT
@@ -413,6 +529,7 @@ BEGIN
         DIVISION__C,
         ITEM_ID__C,
         PROJECT_ID__C,
+        LOCATION_ID__C,
         TRANSACTION_QUANTITY__C,
         UNIT_COST__C,
         EXTENDED_COST__C,
@@ -424,13 +541,15 @@ BEGIN
         CREATEDDATE,
         LASTMODIFIEDDATE,
         SYSTEMMODSTAMP,
-        ISDELETED
+        ISDELETED,
+        TRANSACTION_TYPE__C
     )
     VALUES (
         :P_TRANSACTION_DATE,
         :v_division_id,
         :V_INVENTORY_ITEM,
         :V_EFFECTIVE_PROJECT_ID,
+        :V_LOCATION_ID,
         :P_QTY_TO_ACCEPT,
         :V_UNIT_COST,
         :V_EXTENDED_COST,
@@ -442,7 +561,8 @@ BEGIN
         :V_CURRENT_TS,
         :V_CURRENT_TS,
         :V_CURRENT_TS,
-        FALSE
+        FALSE,
+        ''Receipt''
     );
 
     -- =========================================================================
@@ -457,7 +577,7 @@ BEGIN
         ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
         DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
         CREATEDDATE, LASTMODIFIEDDATE,
-        ITEMID__C, PROJECT_ID__C
+        ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
     ) SELECT
         :V_COMPANY_ID,
         :v_division_id,
@@ -470,7 +590,8 @@ BEGIN
         :V_CURRENT_TS,
         :V_CURRENT_TS,
         :V_INVENTORY_ITEM,
-        :V_EFFECTIVE_PROJECT_ID;
+        :V_EFFECTIVE_PROJECT_ID,
+        ''Receipt'';
 
     -- Credit entry (WIP)
     INSERT INTO GL_TRANSACTIONS__C (
@@ -478,7 +599,7 @@ BEGIN
         ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
         DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
         CREATEDDATE, LASTMODIFIEDDATE,
-        ITEMID__C, PROJECT_ID__C
+        ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
     ) SELECT
         :V_COMPANY_ID,
         :v_division_id,
@@ -491,7 +612,49 @@ BEGIN
         :V_CURRENT_TS,
         :V_CURRENT_TS,
         :V_INVENTORY_ITEM,
-        :V_EFFECTIVE_PROJECT_ID;
+        :V_EFFECTIVE_PROJECT_ID,
+        ''Receipt'';
+
+    -- =========================================================================
+    -- STEP 5D: INSERT WORK ORDER RECEIPT RECORD
+    -- =========================================================================
+    INSERT INTO WORK_ORDER_RECEIPT__C (
+        ISDELETED, NAME, CREATEDDATE, CREATEDBYID,
+        LASTMODIFIEDDATE, LASTMODIFIEDBYID, SYSTEMMODSTAMP,
+        WORK_ORDER_ID__C, INVENTORY_ITEM_ID__C, SITE_ID__C,
+        LOCATION_ID__C, PROJECT_ID__C, DIVISION_ID__C,
+        RECEIVED_QUANTITY__C, TRANSACTION_DATE__C, OPERATION_NUMBER__C,
+        LOT_NO__C, LOT_EXPIRY__C, SERIAL_NUMBERS__C,
+        STATUS__C, CREATED_BY__C, CREATED_DATE__C,
+        LAST_MODIFIED_DATE__C, IS_DELETED__C,
+        UNIT_COST__C, TOTAL_RECEIPT_COST__C, RECEIPT_TYPE__C
+    )
+    VALUES (
+        FALSE,
+        ''WOR-'' || :V_WO_NAME || ''-'' || TO_CHAR(:P_TRANSACTION_DATE, ''YYYYMMDD''),
+        :V_CURRENT_TS, CURRENT_USER(),
+        :V_CURRENT_TS, CURRENT_USER(), :V_CURRENT_TS,
+        :V_WO_ID,
+        :V_INVENTORY_ITEM,
+        :V_SITE_ID,
+        :V_INV_RECORD_ID,
+        :V_EFFECTIVE_PROJECT_ID,
+        :v_division_id,
+        :P_QTY_TO_ACCEPT,
+        :P_TRANSACTION_DATE,
+        :V_MAX_OP_NUMBER,
+        :P_LOT_NO,
+        :P_LOT_EXPIRATION_DATE,
+        :P_SERIAL_NO,
+        :V_NEW_STATUS,
+        CURRENT_USER(),
+        :V_CURRENT_TS,
+        :V_CURRENT_TS,
+        FALSE,
+        :V_UNIT_COST,
+        :V_EXTENDED_COST,
+        IFF(:V_NEW_STATUS = ''Receipt completed'', ''Final'', ''Partial'')
+    );
 
     -- =========================================================================
     -- STEP 6: Update Work_Order__c Header
@@ -502,7 +665,10 @@ BEGIN
            QTY_IN_PROGRESS__C  = :V_NEW_QTY_IN_PROGRESS,
            QTY_REQUIRED__C     = :V_NEW_QTY_REQUIRED,
            STATUS__C           = :V_NEW_STATUS,
+           WO_CLOSED__C        = IFF(:V_NEW_STATUS = ''Receipt completed'', TRUE, WO_CLOSED__C),
+           CLOSED_DATE__C      = IFF(:V_NEW_STATUS = ''Receipt completed'', :P_TRANSACTION_DATE, CLOSED_DATE__C),
            LASTMODIFIEDDATE    = :V_CURRENT_TS,
+           LASTMODIFIEDBYID    = CURRENT_USER(),
            SYSTEMMODSTAMP      = :V_CURRENT_TS
     WHERE  ID = :V_WO_ID
       AND  ISDELETED = FALSE;
@@ -514,6 +680,10 @@ BEGIN
     SET    OPERATION_ACTIVE__C = CASE
                WHEN :V_NEW_STATUS = ''Receipt completed'' THEN FALSE
                ELSE OPERATION_ACTIVE__C
+           END,
+           OPERATION_STATUS__C = CASE
+               WHEN :V_NEW_STATUS = ''Receipt completed'' THEN ''Complete''
+               ELSE OPERATION_STATUS__C
            END,
            LASTMODIFIEDDATE    = :V_CURRENT_TS,
            SYSTEMMODSTAMP      = :V_CURRENT_TS

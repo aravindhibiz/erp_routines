@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.EXTRACT_WORK_ORDER_OPERATIONS("P_WORK_ORDER_IDENTIFIER" VARCHAR)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.EXTRACT_WORK_ORDER_OPERATIONS("P_WORK_ORDER_IDENTIFIER" VARCHAR)
 RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -182,9 +182,11 @@ INTO :v_routing_id, :v_routing_revision
 FROM
 (
     SELECT ID, REVISION__C
-    FROM ROUTING__C
+        FROM ROUTING_MASTER__C
     WHERE INVENTORY_ITEM__C = :v_wo_parent_item_id
       AND IS_ACTIVE__C      = TRUE
+            AND ISDELETED         = FALSE
+            AND (:v_wo_site_id IS NULL OR SITE_ID__C IS NULL OR SITE_ID__C = :v_wo_site_id)
       AND (EFFECTIVE_FROM__C IS NULL OR EFFECTIVE_FROM__C <= :v_wo_due_date)
       AND (EFFECTIVE_TO__C   IS NULL OR EFFECTIVE_TO__C   >= :v_wo_due_date)
     ORDER BY EFFECTIVE_FROM__C DESC NULLS LAST
@@ -206,6 +208,7 @@ FROM
             -- Rework / Refurbish / Disassembly / Labor-Only: routing is optional
             UPDATE WORK_ORDER__C
             SET STATUS__C        = ''Allocated'', 
+            ROUTING_ID__C    = NULL,
             LASTMODIFIEDDATE = :v_now
             WHERE ID = :v_wo_id;
 
@@ -235,6 +238,7 @@ FROM (
     SELECT ID
     FROM ROUTING_OPERATION__C
     WHERE ROUTING_MASTERID__C = :v_routing_id
+      AND ISDELETED           = FALSE
     ORDER BY OPERATION_NUMBER__C
 );
 
@@ -274,8 +278,10 @@ FROM (
             :v_wc_status
         FROM ROUTING_OPERATION__C ro
         LEFT JOIN WORK_CENTER__C wc
-            ON wc.ID = ro.WORK_CENTERID__C
-        WHERE ro.ID = :v_routing_op_id;
+                        ON wc.ID = ro.WORK_CENTERID__C
+                     AND wc.ISDELETED = FALSE
+                WHERE ro.ID = :v_routing_op_id
+                    AND ro.ISDELETED = FALSE;
 
         -- =================================================================
         -- STEP 2a: Validate Work Center exists and is active
@@ -284,7 +290,7 @@ FROM (
             CONTINUE;  -- Skip operations without a work center
         END IF;
 
-        IF (v_wc_status IS NULL OR v_wc_status != ''Active'') THEN
+        IF (v_wc_status IS NULL OR UPPER(TRIM(v_wc_status)) != ''ACTIVE'') THEN
             CONTINUE;  -- Skip operations with inactive work center
         END IF;
 
@@ -324,6 +330,8 @@ FROM (
             RUN_TIME_TYPE__C,
             MACHINE_TYPE__C,
             SCHEDULE_TYPE__C,
+            OPERATION_STATUS__C,
+            OPERATION_DESCRIPTION__C,
             WORK_ORDER_ID__C,
             WORK_CENTER_ID__C,
             MACHINE_NUMBER__C,
@@ -349,6 +357,8 @@ FROM (
             END,                            -- Run Time Type
             :v_machine_type,                 -- Machine Type (from routing)
             :v_schedule_type,                -- Schedule Type (from routing)
+            ''Ready'',
+            :v_op_type,
             :v_wo_id,                        -- Work Order reference
             :v_work_center_id,               -- Work Center reference
             :v_machine_number,               -- Machine Number (from routing)
@@ -378,6 +388,7 @@ FROM (
     -- =========================================================================
     UPDATE WORK_ORDER__C
     SET STATUS__C        = ''Allocated'',
+    ROUTING_ID__C    = :v_routing_id,
     LASTMODIFIEDDATE = :v_now
     WHERE ID = :v_wo_id;
 

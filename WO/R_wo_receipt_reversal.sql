@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.WORK_ORDER_RECEIPT_REVERSAL("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_LOCATION_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" TIMESTAMP_NTZ(9), "P_QTY_TO_REVERSE" NUMBER(16,6), "P_LOT_NO" VARCHAR DEFAULT null, "P_SERIAL_NO" VARCHAR DEFAULT null, "P_REVERSAL_REASON" VARCHAR DEFAULT null)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.WORK_ORDER_RECEIPT_REVERSAL("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_LOCATION_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_QTY_TO_REVERSE" NUMBER(16,6), "P_LOT_NO" VARCHAR DEFAULT null, "P_SERIAL_NO" VARCHAR DEFAULT null, "P_REVERSAL_REASON" VARCHAR DEFAULT null)
 RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -48,6 +48,16 @@ DECLARE
     V_INV_RECORD_ID         VARCHAR;
     V_INV_CURRENT_QTY       NUMBER(16,6);
     V_ITEM_PROJECT_EXISTS   NUMBER;
+
+    -- =========================================================================
+    -- Cost method / costing variables
+    -- =========================================================================
+    V_COST_METHOD           VARCHAR;
+    V_STD_COST              NUMBER(18,6);
+    V_IP_CURRENT_AVG_COST   NUMBER(18,6);
+    V_IP_CURRENT_TOTAL_COST NUMBER(18,5);
+    V_IP_NEW_TOTAL_COST     NUMBER(18,5);
+    V_IP_NEW_AVG_COST       NUMBER(18,6);
 
     -- =========================================================================
     -- Effective project
@@ -120,9 +130,9 @@ BEGIN
         RETURN COALESCE(V_MESSAGE, ''ERROR: Invalid Location'');
     END IF;
 
-    -- Resolve Company from Division
-    SELECT COMPANY_ID__C
-      INTO :V_COMPANY_ID
+    -- Resolve Company and Cost Method from Division
+    SELECT COMPANY_ID__C, COST_METHOD__C
+      INTO :V_COMPANY_ID, :V_COST_METHOD
       FROM DIVISION__C
      WHERE ID = :V_DIVISION_ID;
 
@@ -186,6 +196,11 @@ BEGIN
     V_EFFECTIVE_PROJECT_ID := V_WO_PROJECT_ID;
 
     -- =========================================================================
+    -- BEGIN TRANSACTION
+    -- =========================================================================
+    BEGIN TRANSACTION;
+
+    -- =========================================================================
     -- STEP 1 : Reverse Inventory Item by Location
     --          Reduce on-hand quantity for the reversed receipt.
     --          If record is found — decrement; if the record does not exist,
@@ -222,7 +237,65 @@ BEGIN
     -- correction is still required (e.g. item moved to another location).
 
     -- =========================================================================
-    -- STEP 2 : Reverse ITEM_PROJECT__C on-hand quantity
+    -- STEP 2 : Resolve Unit Cost from Division Cost Method
+    --          Standard Cost → ITEM_STD__C.STANDARD_TOTAL_COST__C (active record)
+    --          Weighted Avg  → ITEM_PROJECT__C.AVERAGE_COST__C for this project/item
+    -- =========================================================================
+    IF (V_COST_METHOD = ''Standard Cost'') THEN
+
+        BEGIN
+            SELECT STANDARD_TOTAL_COST__C
+              INTO :V_UNIT_COST
+              FROM ITEM_STD__C
+             WHERE ITEM_ID__C   = :V_INVENTORY_ITEM
+               AND IS_ACTIVE__C = TRUE
+               AND ISDELETED    = FALSE
+             LIMIT 1;
+        EXCEPTION
+            WHEN OTHER THEN
+                V_UNIT_COST := NULL;
+        END;
+
+        IF (V_UNIT_COST IS NULL) THEN
+            ROLLBACK;
+            RETURN OBJECT_CONSTRUCT(
+                ''status'',            ''ERROR'',
+                ''message'',           ''No active standard cost found for item.'',
+                ''work_order_number'', :P_WORK_ORDER_IDENTIFIER,
+                ''item_id'',           :V_INVENTORY_ITEM
+            );
+        END IF;
+
+    ELSE  -- Weighted Average
+
+        BEGIN
+            SELECT NVL(AVERAGE_COST__C, 0),
+                   NVL(TOTAL_COST_VALUE__C, 0)
+              INTO :V_IP_CURRENT_AVG_COST,
+                   :V_IP_CURRENT_TOTAL_COST
+              FROM ITEM_PROJECT__C
+             WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
+               AND ITEM__C    = :V_INVENTORY_ITEM
+               AND ISDELETED  = FALSE
+             LIMIT 1;
+        EXCEPTION
+            WHEN OTHER THEN
+                V_IP_CURRENT_AVG_COST   := 0;
+                V_IP_CURRENT_TOTAL_COST := 0;
+        END;
+
+        V_UNIT_COST := NVL(V_IP_CURRENT_AVG_COST, 0);
+
+    END IF;
+
+    V_EXTENDED_COST := V_UNIT_COST * P_QTY_TO_REVERSE;
+    V_DEBIT_AMOUNT  := V_EXTENDED_COST;
+    V_CREDIT_AMOUNT := V_EXTENDED_COST;
+
+    -- =========================================================================
+    -- STEP 3 : Reverse ITEM_PROJECT__C on-hand quantity and cost balances
+    --          Standard Cost → decrement qty and total cost value; avg unchanged
+    --          Weighted Avg  → decrement qty and total cost; recalculate avg
     -- =========================================================================
     SELECT COUNT(*)
       INTO :V_ITEM_PROJECT_EXISTS
@@ -232,39 +305,50 @@ BEGIN
        AND ISDELETED  = FALSE;
 
     IF (V_ITEM_PROJECT_EXISTS > 0) THEN
-        UPDATE ITEM_PROJECT__C
-           SET ONHAND_QUANTITY__C = NVL(ONHAND_QUANTITY__C, 0) - :P_QTY_TO_REVERSE,
-               LASTMODIFIEDDATE   = :V_CURRENT_TS,
-               LASTMODIFIEDBYID   = ''SYSTEM''
-         WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
-           AND ITEM__C    = :V_INVENTORY_ITEM
-           AND ISDELETED  = FALSE;
-    END IF;
 
-    -- =========================================================================
-    -- STEP 3 : Compute Unit Cost and Extended Cost
-    --          Mirror the receipt cost logic:
-    --          • If prior accepted qty > 0  → unit cost = total cost / accepted qty
-    --          • If no prior accepted qty   → unit cost = total cost / required qty
-    --          Extended cost = unit cost * qty being reversed (positive value;
-    --          the negative sign is carried in QTY_IMPACT and GL credit/debit direction).
-    -- =========================================================================
-    IF (NVL(V_QTY_ACCEPTED, 0) > 0) THEN
-        V_UNIT_COST := NVL(V_WO_TOTAL_COST, 0) / V_QTY_ACCEPTED;
-    ELSEIF (NVL(V_QTY_REQUIRED, 0) > 0) THEN
-        V_UNIT_COST := NVL(V_WO_TOTAL_COST, 0) / V_QTY_REQUIRED;
-    ELSE
-        ROLLBACK;
-        RETURN OBJECT_CONSTRUCT(
-            ''status'',            ''ERROR'',
-            ''message'',           ''Cannot determine unit cost — both accepted and required quantities are zero.'',
-            ''work_order_number'', :P_WORK_ORDER_IDENTIFIER
-        );
-    END IF;
+        IF (V_COST_METHOD = ''Standard Cost'') THEN
+            UPDATE ITEM_PROJECT__C
+               SET ONHAND_QUANTITY__C  = NVL(ONHAND_QUANTITY__C, 0) - :P_QTY_TO_REVERSE,
+                   TOTAL_COST_VALUE__C = GREATEST(NVL(TOTAL_COST_VALUE__C, 0) - :V_EXTENDED_COST, 0),
+                   LAST_COST_UPDATE__C = :V_CURRENT_TS,
+                   LASTMODIFIEDDATE    = :V_CURRENT_TS,
+                   LASTMODIFIEDBYID    = ''SYSTEM''
+             WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
+               AND ITEM__C    = :V_INVENTORY_ITEM
+               AND ISDELETED  = FALSE;
 
-    V_EXTENDED_COST := V_UNIT_COST * P_QTY_TO_REVERSE;
-    V_DEBIT_AMOUNT  := V_EXTENDED_COST;
-    V_CREDIT_AMOUNT := V_EXTENDED_COST;
+        ELSE  -- Weighted Average
+
+            V_IP_NEW_TOTAL_COST :=
+                GREATEST(NVL(V_IP_CURRENT_TOTAL_COST, 0) - :V_EXTENDED_COST, 0);
+
+            -- Recalculate average cost only when remaining qty > 0
+            SELECT CASE
+                       WHEN NVL(ONHAND_QUANTITY__C, 0) - :P_QTY_TO_REVERSE > 0
+                       THEN :V_IP_NEW_TOTAL_COST / (NVL(ONHAND_QUANTITY__C, 0) - :P_QTY_TO_REVERSE)
+                       ELSE 0
+                   END
+              INTO :V_IP_NEW_AVG_COST
+              FROM ITEM_PROJECT__C
+             WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
+               AND ITEM__C    = :V_INVENTORY_ITEM
+               AND ISDELETED  = FALSE
+             LIMIT 1;
+
+            UPDATE ITEM_PROJECT__C
+               SET ONHAND_QUANTITY__C  = NVL(ONHAND_QUANTITY__C, 0) - :P_QTY_TO_REVERSE,
+                   TOTAL_COST_VALUE__C  = :V_IP_NEW_TOTAL_COST,
+                   AVERAGE_COST__C      = :V_IP_NEW_AVG_COST,
+                   LAST_COST_UPDATE__C  = :V_CURRENT_TS,
+                   LASTMODIFIEDDATE     = :V_CURRENT_TS,
+                   LASTMODIFIEDBYID     = ''SYSTEM''
+             WHERE PROJECT__C = :V_EFFECTIVE_PROJECT_ID
+               AND ITEM__C    = :V_INVENTORY_ITEM
+               AND ISDELETED  = FALSE;
+
+        END IF;
+
+    END IF;
 
     -- =========================================================================
     -- STEP 4 : GL Period Lookup
@@ -332,6 +416,7 @@ BEGIN
         DIVISION__C,
         ITEM_ID__C,
         PROJECT_ID__C,
+        LOCATION_ID__C,
         TRANSACTION_QUANTITY__C,
         UNIT_COST__C,
         EXTENDED_COST__C,
@@ -343,13 +428,15 @@ BEGIN
         CREATEDDATE,
         LASTMODIFIEDDATE,
         SYSTEMMODSTAMP,
-        ISDELETED
+        ISDELETED,
+        TRANSACTION_TYPE__C
     )
     VALUES (
         :P_TRANSACTION_DATE,
         :V_DIVISION_ID,
         :V_INVENTORY_ITEM,
         :V_EFFECTIVE_PROJECT_ID,
+        :V_LOCATION_ID,
         -1 * :P_QTY_TO_REVERSE,        -- negative qty signals reversal
         :V_UNIT_COST,
         -1 * :V_EXTENDED_COST,         -- negative cost signals reversal
@@ -361,7 +448,8 @@ BEGIN
         :V_CURRENT_TS,
         :V_CURRENT_TS,
         :V_CURRENT_TS,
-        FALSE
+        FALSE,
+        ''Reversal''
     );
 
     -- =========================================================================
@@ -377,7 +465,7 @@ BEGIN
         ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
         DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
         CREATEDDATE, LASTMODIFIEDDATE,
-        ITEMID__C, PROJECT_ID__C
+        ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
     ) SELECT
         :V_COMPANY_ID,
         :V_DIVISION_ID,
@@ -390,7 +478,8 @@ BEGIN
         :V_CURRENT_TS,
         :V_CURRENT_TS,
         :V_INVENTORY_ITEM,
-        :V_EFFECTIVE_PROJECT_ID;
+        :V_EFFECTIVE_PROJECT_ID,
+        ''Reversal'';
 
     -- Credit entry (Inventory — reverse the asset increase from original receipt)
     INSERT INTO GL_TRANSACTIONS__C (
@@ -398,7 +487,7 @@ BEGIN
         ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
         DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
         CREATEDDATE, LASTMODIFIEDDATE,
-        ITEMID__C, PROJECT_ID__C
+        ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
     ) SELECT
         :V_COMPANY_ID,
         :V_DIVISION_ID,
@@ -411,7 +500,8 @@ BEGIN
         :V_CURRENT_TS,
         :V_CURRENT_TS,
         :V_INVENTORY_ITEM,
-        :V_EFFECTIVE_PROJECT_ID;
+        :V_EFFECTIVE_PROJECT_ID,
+        ''Reversal'';
 
     -- =========================================================================
     -- STEP 8 : Recompute Work Order quantities and determine new Status
@@ -460,9 +550,10 @@ BEGIN
     -- =========================================================================
     IF (V_WO_STATUS = ''Receipt completed'') THEN
         UPDATE WORK_ORDER_OPERATION__C
-           SET OPERATION_ACTIVE__C = TRUE,
-               LASTMODIFIEDDATE    = :V_CURRENT_TS,
-               SYSTEMMODSTAMP      = :V_CURRENT_TS
+           SET OPERATION_ACTIVE__C  = TRUE,
+               OPERATION_STATUS__C  = ''In Progress'',
+               LASTMODIFIEDDATE     = :V_CURRENT_TS,
+               SYSTEMMODSTAMP       = :V_CURRENT_TS
          WHERE WORK_ORDER_ID__C = :V_WO_ID
            AND ISDELETED        = FALSE;
     END IF;

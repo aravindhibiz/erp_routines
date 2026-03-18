@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.TIME_AND_QTY_BOOKING_REVERSAL("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_OPERATION_NUMBER" NUMBER(38,0), "P_MFG_USER_IDENTIFIER" VARCHAR, "P_BOOKING_TYPE" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_HOURS_TO_REVERSE" NUMBER(16,6) DEFAULT 0, "P_QUANTITY_TO_REVERSE" NUMBER(38,0) DEFAULT 0, "P_SETUP_INDICATOR" BOOLEAN DEFAULT FALSE, "P_REVERSAL_REASON" VARCHAR DEFAULT null)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.TIME_AND_QTY_BOOKING_REVERSAL("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_OPERATION_NUMBER" NUMBER(38,0), "P_MFG_USER_IDENTIFIER" VARCHAR, "P_BOOKING_TYPE" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_HOURS_TO_REVERSE" NUMBER(16,6) DEFAULT 0, "P_QUANTITY_TO_REVERSE" NUMBER(38,0) DEFAULT 0, "P_SETUP_INDICATOR" BOOLEAN DEFAULT FALSE, "P_REVERSAL_REASON" VARCHAR DEFAULT null)
 RETURNS VARCHAR
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -300,8 +300,9 @@ BEGIN
     END IF;
 
     -- ================================================================
-    -- DML OPERATIONS — No partial posting allowed
+    -- DML OPERATIONS
     -- ================================================================
+    BEGIN TRANSACTION;
 
     -- ----------------------------------------------------------------
     -- STEP 10 : CREATE REVERSAL COST TRANSACTION (only when Hours > 0)
@@ -328,7 +329,9 @@ BEGIN
             CREDIT_ACCOUNT__C,
             DEBIT_ACCOUNT__C,
             TRANSACTION_ID__C,
-            TRANSACTION_SUB_ID__C
+            TRANSACTION_SUB_ID__C,
+            LOCATION_ID__C,
+            TRANSACTION_TYPE__C
         )
         VALUES (
             FALSE,
@@ -337,7 +340,7 @@ BEGIN
             CURRENT_TIMESTAMP(),
             :V_MFG_USER_VALID,
             CURRENT_TIMESTAMP(),
-            :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+            :P_TRANSACTION_DATE,
             :V_DIVISION_ID,
             :V_WO_ITEM_ID,
             :V_WO_PROJECT_ID,
@@ -348,7 +351,9 @@ BEGIN
             :V_DEBIT_ACCOUNT,                 -- SWAPPED: original debit → now credit
             :V_CREDIT_ACCOUNT,                -- SWAPPED: original credit → now debit
             :V_TRANSACTION_TYPE,
-            ''REVERSAL''                      -- Sub-ID marks this as a reversal
+            ''REVERSAL'',                     -- Sub-ID marks this as a reversal
+            NULL,                             -- LOCATION_ID__C (N/A for T&Q)
+            ''Reversal''
         );
 
         -- ----------------------------------------------------------------
@@ -364,12 +369,12 @@ BEGIN
             ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
             DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
             CREATEDDATE, LASTMODIFIEDDATE,
-            ITEMID__C, PROJECT_ID__C
+            ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
         ) SELECT
             :V_COMPANY_ID,
             :V_DIVISION_ID,
             :V_CREDIT_ACCOUNT,                -- Original credit account now receives debit
-            :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+            :P_TRANSACTION_DATE,
             :V_GL_YEAR_ID,
             :V_GL_PERIOD_ID,
             :V_DEBIT_AMOUNT,                  -- Positive debit amount
@@ -377,7 +382,8 @@ BEGIN
             CURRENT_TIMESTAMP(),
             CURRENT_TIMESTAMP(),
             :V_WO_ITEM_ID,
-            :V_WO_PROJECT_ID;
+            :V_WO_PROJECT_ID,
+            ''Reversal'';
 
         -- Reversal Credit entry (WIP — was originally debited)
         INSERT INTO GL_TRANSACTIONS__C (
@@ -385,12 +391,12 @@ BEGIN
             ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
             DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
             CREATEDDATE, LASTMODIFIEDDATE,
-            ITEMID__C, PROJECT_ID__C
+            ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
         ) SELECT
             :V_COMPANY_ID,
             :V_DIVISION_ID,
             :V_DEBIT_ACCOUNT,                 -- Original debit account now receives credit
-            :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+            :P_TRANSACTION_DATE,
             :V_GL_YEAR_ID,
             :V_GL_PERIOD_ID,
             0,
@@ -398,7 +404,8 @@ BEGIN
             CURRENT_TIMESTAMP(),
             CURRENT_TIMESTAMP(),
             :V_WO_ITEM_ID,
-            :V_WO_PROJECT_ID;
+            :V_WO_PROJECT_ID,
+            ''Reversal'';
 
     END IF;
 
@@ -462,10 +469,11 @@ BEGIN
             AND :V_NEW_QTY_COMPLETED < NVL(:V_WO_QTY_REQUIRED, 0)) THEN
 
             UPDATE WORK_ORDER_OPERATION__C
-               SET OPERATION_ACTIVE__C = TRUE,
-                   LASTMODIFIEDDATE    = CURRENT_TIMESTAMP(),
-                   LASTMODIFIEDBYID    = :V_MFG_USER_VALID,
-                   SYSTEMMODSTAMP      = CURRENT_TIMESTAMP()
+               SET OPERATION_ACTIVE__C  = TRUE,
+                   OPERATION_STATUS__C  = ''In Progress'',
+                   LASTMODIFIEDDATE     = CURRENT_TIMESTAMP(),
+                   LASTMODIFIEDBYID     = :V_MFG_USER_VALID,
+                   SYSTEMMODSTAMP       = CURRENT_TIMESTAMP()
              WHERE ID = :V_OP_ID;
         END IF;
     END IF;
@@ -478,6 +486,39 @@ BEGIN
            LASTMODIFIEDBYID = :V_MFG_USER_VALID,
            SYSTEMMODSTAMP   = CURRENT_TIMESTAMP()
      WHERE ID = :V_WO_ID;
+
+    -- ----------------------------------------------------------------
+    -- STEP 14B : REVERSE WO COST
+    -- ----------------------------------------------------------------
+    IF (:V_HOURS > 0) THEN
+        MERGE INTO WORK_ORDER_COST__C T
+        USING (SELECT :V_WO_ID AS WO_ID) S
+        ON    T.WORK_ORDER_ID__C = S.WO_ID
+          AND T.ISDELETED = FALSE
+        WHEN MATCHED THEN UPDATE SET
+            LABOR_COST__C   = CASE WHEN :P_BOOKING_TYPE = ''Labor''
+                                   THEN GREATEST(NVL(T.LABOR_COST__C, 0) + :V_EXTENDED_COST, 0)
+                                   ELSE T.LABOR_COST__C END,
+            MACHINE_COST__C = CASE WHEN :P_BOOKING_TYPE = ''Machine''
+                                   THEN GREATEST(NVL(T.MACHINE_COST__C, 0) + :V_EXTENDED_COST, 0)
+                                   ELSE T.MACHINE_COST__C END,
+            TOTAL_COST__C   = GREATEST(
+                                NVL(T.MATERIAL_COST__C, 0)
+                              + CASE WHEN :P_BOOKING_TYPE = ''Labor''
+                                     THEN GREATEST(NVL(T.LABOR_COST__C, 0) + :V_EXTENDED_COST, 0)
+                                     ELSE NVL(T.LABOR_COST__C, 0) END
+                              + CASE WHEN :P_BOOKING_TYPE = ''Machine''
+                                     THEN GREATEST(NVL(T.MACHINE_COST__C, 0) + :V_EXTENDED_COST, 0)
+                                     ELSE NVL(T.MACHINE_COST__C, 0) END
+                              + NVL(T.OVERHEAD_COST__C, 0), 0),
+            LASTMODIFIEDDATE = CURRENT_TIMESTAMP(),
+            LASTMODIFIEDBYID = :V_MFG_USER_VALID;
+    END IF;
+
+    -- ================================================================
+    -- COMMIT
+    -- ================================================================
+    COMMIT;
 
     -- ================================================================
     -- SUCCESS RESPONSE
@@ -494,6 +535,7 @@ BEGIN
 
 EXCEPTION
     WHEN OTHER THEN
+        ROLLBACK;
         RETURN ''ERROR: Unexpected failure — '' || SQLERRM;
 END;
 ';

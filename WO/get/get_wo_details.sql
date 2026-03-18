@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.GET_WORK_ORDER_DETAILS("P_WO_INPUT" VARCHAR)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.GET_WORK_ORDER_DETAILS("P_WO_INPUT" VARCHAR)
 RETURNS VARCHAR
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -13,33 +13,40 @@ V_NAME VARCHAR;
 V_WORK_ORDER_NUMBER__C VARCHAR;
 V_WORK_ORDER_TYPE__C VARCHAR;
 V_STATUS__C VARCHAR;
-V_QTY__C NUMBER(12,2);
+
+V_QTY__C NUMBER(16,6);
+V_QTY_REQUIRED__C NUMBER(16,6);
+V_QUANTITY_ACCEPTED__C NUMBER(16,6);
+
 V_DUE_DATE__C DATE;
 V_WO_CLOSED__C BOOLEAN;
+
 V_PARENT_ITEM__C VARCHAR;
 V_SITE_ID__C VARCHAR;
 V_PROJECT_ID__C VARCHAR;
 V_DIVISION_ID__C VARCHAR;
 V_INVENTORY_ITEM__C VARCHAR;
-V_RESULT VARCHAR;
-V_QTY_REQUIRED__C NUMBER(12,2);
-V_QUANTITY_ACCEPTED__C NUMBER(12,2);
+
 V_WORK_ORDER_TOTAL_COST__C NUMBER(12,2);
+
+/* NEW FIELDS */
+V_CLOSED_DATE__C DATE;
+V_RELEASE_DATE__C DATE;
+V_PRIORITY__C NUMBER(5,2);
+V_START_DATE__C DATE;
+V_ROUTING_ID__C VARCHAR;
+V_BOM_ID__C VARCHAR;
+
+V_RESULT VARCHAR;
+
 BEGIN
 
 BEGIN TRANSACTION;
 
-/* =========================
-   CLEAN INPUT
-========================= */
-
+-- CLEAN INPUT
 V_INPUT := UPPER(TRIM(P_WO_INPUT));
 
-
-/* =========================
-   VALIDATE INPUT
-========================= */
-
+-- VALIDATE INPUT
 IF (V_INPUT IS NULL OR V_INPUT = '''') THEN
 
     ROLLBACK;
@@ -54,11 +61,7 @@ IF (V_INPUT IS NULL OR V_INPUT = '''') THEN
 
 END IF;
 
-
-/* =========================
-   FETCH Work Order
-   (NAME OR Order Number)
-========================= */
+-- FETCH WORK ORDER
 
 SELECT
         ID,
@@ -76,7 +79,16 @@ SELECT
         PROJECT_ID__C,
         DIVISION_ID__C,
         INVENTORY_ITEM__C,
-        WORK_ORDER_TOTAL_COST__C
+        WORK_ORDER_TOTAL_COST__C,
+
+        /* NEW FIELDS */
+        CLOSED_DATE__C,
+        RELEASE_DATE__C,
+        PRIORITY__C,
+        START_DATE__C,
+        ROUTING_ID__C,
+        BOM_ID__C
+
 INTO
         :V_ID,
         :V_NAME,
@@ -93,19 +105,25 @@ INTO
         :V_PROJECT_ID__C,
         :V_DIVISION_ID__C,
         :V_INVENTORY_ITEM__C,
-        :V_WORK_ORDER_TOTAL_COST__C
+        :V_WORK_ORDER_TOTAL_COST__C,
+
+        /* NEW FIELD VARIABLES */
+        :V_CLOSED_DATE__C,
+        :V_RELEASE_DATE__C,
+        :V_PRIORITY__C,
+        :V_START_DATE__C,
+        :V_ROUTING_ID__C,
+        :V_BOM_ID__C
+
 FROM WORK_ORDER__C
 WHERE (
-       UPPER(TRIM(NAME)) = :V_INPUT
-    OR UPPER(TRIM(WORK_ORDER_NUMBER__C)) = :V_INPUT
+        UPPER(TRIM(NAME)) = :V_INPUT
+     OR UPPER(TRIM(WORK_ORDER_NUMBER__C)) = :V_INPUT
 )
-AND ISDELETED = FALSE;
+AND ISDELETED = FALSE
+LIMIT 1;
 
-
-/* =========================
-   NOT FOUND
-========================= */
-
+-- NOT FOUND
 IF (V_ID IS NULL) THEN
 
     ROLLBACK;
@@ -120,9 +138,7 @@ IF (V_ID IS NULL) THEN
 
 END IF;
 
-/* =========================
-   SUCCESS RESPONSE
-========================= */
+-- SUCCESS RESPONSE
 
 V_RESULT := TO_JSON(
     OBJECT_CONSTRUCT(
@@ -135,7 +151,7 @@ V_RESULT := TO_JSON(
             ''status'', V_STATUS__C,
             ''quantity'', V_QTY__C,
             ''quantity_required'', V_QTY_REQUIRED__C,
-            ''quantity_accepted'', V_QUANTITY_ACCEPTED__C,
+            ''quantity_accepted__c'', V_QUANTITY_ACCEPTED__C,
             ''due_date'', V_DUE_DATE__C,
             ''wo_closed'', V_WO_CLOSED__C,
             ''parent_item'', V_PARENT_ITEM__C,
@@ -143,7 +159,15 @@ V_RESULT := TO_JSON(
             ''project_id__c'', V_PROJECT_ID__C,
             ''division_id'', V_DIVISION_ID__C,
             ''inventory_item'', V_INVENTORY_ITEM__C,
-            ''wo_total_cost'', V_WORK_ORDER_TOTAL_COST__C
+            ''wo_total_cost'', V_WORK_ORDER_TOTAL_COST__C,
+
+            /* NEW RESPONSE FIELDS */
+            ''closed_date'', V_CLOSED_DATE__C,
+            ''release_date'', V_RELEASE_DATE__C,
+            ''priority'', V_PRIORITY__C,
+            ''start_date'', V_START_DATE__C,
+            ''routing_id'', V_ROUTING_ID__C,
+            ''bom_id'', V_BOM_ID__C
         )
     )
 );
@@ -151,11 +175,6 @@ V_RESULT := TO_JSON(
 COMMIT;
 
 RETURN :V_RESULT;
-
-
-/* =========================
-   SYSTEM ERROR
-========================= */
 
 EXCEPTION
 WHEN OTHER THEN

@@ -1,12 +1,14 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.CREATE_WORK_ORDER("P_WORK_ORDER_NAME" VARCHAR, "P_DIVISION_NAME" VARCHAR, "P_PARENT_ITEM_NAME" VARCHAR, "P_QTY_REQUIRED" NUMBER(12,2), "P_DUE_DATE" DATE, "P_PROJECT_NAME" VARCHAR, "P_WORK_ORDER_TYPE" VARCHAR DEFAULT null, "P_SITE_NAME" VARCHAR DEFAULT null)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.CREATE_WORK_ORDER("P_WORK_ORDER_NAME" VARCHAR, "P_DIVISION_NAME" VARCHAR, "P_PARENT_ITEM_NAME" VARCHAR, "P_QTY_REQUIRED" NUMBER(12,2), "P_DUE_DATE" DATE, "P_PROJECT_NAME" VARCHAR, "P_WORK_ORDER_TYPE" VARCHAR DEFAULT null, "P_SITE_NAME" VARCHAR DEFAULT null)
 RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
     V_DIVISION_ID        VARCHAR;
+    V_DIVISION_ACTIVE    BOOLEAN;
     V_PARENT_ITEM_ID     VARCHAR;
     V_PARENT_DIVISION    VARCHAR;
+    V_PARENT_ITEM_ACTIVE BOOLEAN;
     V_PROJECT_ID         VARCHAR;
     V_PROJECT_DIVISION   VARCHAR;
     V_SITE_ID            VARCHAR;
@@ -28,11 +30,21 @@ BEGIN
                                 ''message'',''Invalid Work Order Type.'');
     END IF;
 
+        IF (P_QTY_REQUIRED IS NULL OR P_QTY_REQUIRED <= 0) THEN
+                RETURN OBJECT_CONSTRUCT(''success'',FALSE,
+                                                                ''message'',''Quantity required must be greater than 0.'');
+        END IF;
+
+        IF (P_DUE_DATE IS NULL) THEN
+                RETURN OBJECT_CONSTRUCT(''success'',FALSE,
+                                                                ''message'',''Due Date is required.'');
+        END IF;
+
     ------------------------------------------------------------
     -- VALIDATE DIVISION
     ------------------------------------------------------------
-    SELECT Id
-    INTO :V_DIVISION_ID
+        SELECT Id, Is_Active__c
+        INTO :V_DIVISION_ID, :V_DIVISION_ACTIVE
     FROM Division__c
     WHERE Name = :P_DIVISION_NAME
       AND IsDeleted = FALSE
@@ -43,11 +55,16 @@ BEGIN
                                 ''message'',''Division not found.'');
     END IF;
 
+        IF (COALESCE(V_DIVISION_ACTIVE, FALSE) = FALSE) THEN
+                RETURN OBJECT_CONSTRUCT(''success'',FALSE,
+                                                                ''message'',''Division is inactive.'');
+        END IF;
+
     ------------------------------------------------------------
     -- VALIDATE PARENT ITEM
     ------------------------------------------------------------
-    SELECT Id, Division__c
-    INTO :V_PARENT_ITEM_ID, :V_PARENT_DIVISION
+        SELECT Id, Division__c, Is_Active__c
+        INTO :V_PARENT_ITEM_ID, :V_PARENT_DIVISION, :V_PARENT_ITEM_ACTIVE
     FROM Item__c
     WHERE Name = :P_PARENT_ITEM_NAME
       AND IsDeleted = FALSE
@@ -56,6 +73,11 @@ BEGIN
     IF (V_PARENT_ITEM_ID IS NULL OR V_PARENT_DIVISION != V_DIVISION_ID) THEN
         RETURN OBJECT_CONSTRUCT(''success'',FALSE,
                                 ''message'',''Invalid Parent Item or division mismatch.'');
+    END IF;
+
+    IF (COALESCE(V_PARENT_ITEM_ACTIVE, FALSE) = FALSE) THEN
+        RETURN OBJECT_CONSTRUCT(''success'',FALSE,
+                                ''message'',''Parent Item is inactive.'');
     END IF;
 
     ------------------------------------------------------------
@@ -76,7 +98,7 @@ BEGIN
     ------------------------------------------------------------
     -- OPTIONAL SITE
     ------------------------------------------------------------
-    IF (P_SITE_NAME IS NOT NULL) THEN
+        IF (P_SITE_NAME IS NOT NULL AND TRIM(P_SITE_NAME) <> '''') THEN
         SELECT Id, Division__c
         INTO :V_SITE_ID, :V_SITE_DIVISION
         FROM Site__c
@@ -137,10 +159,16 @@ BEGIN
     ------------------------------------------------------------
     -- FETCH LAST INSERTED NUMBER
     ------------------------------------------------------------
-    SELECT MAX(WO_NUM), MAX(Id)
+        SELECT WO_NUM, Id
     INTO :V_WO_NUM, :V_WO_ID
     FROM Work_Order__c
-    WHERE Division_Id__c = :V_DIVISION_ID;
+        WHERE Division_Id__c = :V_DIVISION_ID
+            AND Name = :P_WORK_ORDER_NAME
+            AND Parent_Item__c = :V_PARENT_ITEM_ID
+            AND Project_Id__c = :V_PROJECT_ID
+            AND CreatedById = CURRENT_USER
+        ORDER BY WO_NUM DESC
+        LIMIT 1;
 
     ------------------------------------------------------------
     -- UPDATE FORMATTED WO NUMBER

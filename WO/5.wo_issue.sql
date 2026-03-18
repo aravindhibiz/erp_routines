@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.WORK_ORDER_ISSUE_V2("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_LINES_JSON" VARCHAR, "P_ALLOW_OVER_ISSUE" BOOLEAN DEFAULT FALSE, "P_ALLOW_ISSUE_WITHOUT_PICKLIST" BOOLEAN DEFAULT FALSE)
+﻿CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.WORK_ORDER_ISSUE("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_LINES_JSON" VARCHAR, "P_ALLOW_OVER_ISSUE" BOOLEAN DEFAULT FALSE, "P_ALLOW_ISSUE_WITHOUT_PICKLIST" BOOLEAN DEFAULT FALSE)
 RETURNS VARCHAR
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -36,6 +36,9 @@ DECLARE
     V_PARSED_JSON           VARIANT;
     V_STATUS                VARCHAR;
     V_MESSAGE               VARCHAR;
+
+    /* ── Cost method ─────────────────────────────────── */
+    V_COST_METHOD           VARCHAR;
 
     /* ── Result summary ─────────────────────────────── */
     V_TOTAL_EXTENDED_COST   NUMBER(18,2);
@@ -113,8 +116,8 @@ BEGIN
        STEP 4 : RESOLVE COMPANY FROM DIVISION
     ════════════════════════════════════════════════════════════ */
 
-    SELECT COMPANY_ID__C
-    INTO :V_COMPANY_ID
+    SELECT COMPANY_ID__C, COST_METHOD__C
+    INTO :V_COMPANY_ID, :V_COST_METHOD
     FROM DIVISION__C
     WHERE ID = :V_WO_DIVISION_ID;
 
@@ -241,10 +244,11 @@ BEGIN
         FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
         WHERE NULLIF(TRIM(f.value:location_name::VARCHAR), '''') IS NOT NULL
           AND NOT EXISTS (
-              SELECT 1 FROM LOCATION_ID__C
+              SELECT 1 FROM LOCATION__C
               WHERE UPPER(TRIM(NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
                 AND DIVISION_ID__C = :V_WO_DIVISION_ID
                 AND ISDELETED = FALSE
+                AND IS_ACTIVE__C = TRUE
           )
 
         UNION ALL
@@ -338,10 +342,11 @@ BEGIN
         JOIN TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
         JOIN ITEM__C itm ON itm.ID = woc.INVENTORY_ITEMID__C
-        JOIN LOCATION_ID__C loc
+        JOIN LOCATION__C loc
           ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
          AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
          AND loc.ISDELETED = FALSE
+         AND loc.IS_ACTIVE__C = TRUE
         LEFT JOIN INVENTORY_ITEM_BY_LOCATION__C ibl_m
           ON ibl_m.ITEM_NO__C   = woc.INVENTORY_ITEMID__C
          AND ibl_m.LOCATION__C  = loc.ID
@@ -363,10 +368,11 @@ BEGIN
         JOIN TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
         JOIN ITEM__C itm ON itm.ID = woc.INVENTORY_ITEMID__C
-        JOIN LOCATION_ID__C loc
+        JOIN LOCATION__C loc
           ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
          AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
          AND loc.ISDELETED = FALSE
+         AND loc.IS_ACTIVE__C = TRUE
         JOIN (
             SELECT ITEM_NO__C, LOCATION__C, LOT_NO__C,
                    SUM(QUANTITY__C) AS avail_qty
@@ -393,10 +399,11 @@ BEGIN
         JOIN TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
         JOIN ITEM__C itm ON itm.ID = woc.INVENTORY_ITEMID__C
-        JOIN LOCATION_ID__C loc
+        JOIN LOCATION__C loc
           ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
          AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
          AND loc.ISDELETED = FALSE
+         AND loc.IS_ACTIVE__C = TRUE
         JOIN INVENTORY_ITEM_BY_LOCATION__C ibl
           ON ibl.ITEM_NO__C  = woc.INVENTORY_ITEMID__C
          AND ibl.LOCATION__C = loc.ID
@@ -417,10 +424,11 @@ BEGIN
         JOIN TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
         JOIN ITEM__C itm ON itm.ID = woc.INVENTORY_ITEMID__C
-        JOIN LOCATION_ID__C loc
+        JOIN LOCATION__C loc
           ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
          AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
          AND loc.ISDELETED = FALSE
+         AND loc.IS_ACTIVE__C = TRUE
         , TABLE(SPLIT_TO_TABLE(f.value:serial_list::VARCHAR, '','')) s
         WHERE woc.WORK_ORDERID__C = :V_WO_ID
           AND itm.SERIAL_CONTROLLED__C = TRUE
@@ -445,10 +453,11 @@ BEGIN
         JOIN TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
         JOIN ITEM__C itm ON itm.ID = woc.INVENTORY_ITEMID__C
-        JOIN LOCATION_ID__C loc
+        JOIN LOCATION__C loc
           ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
          AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
          AND loc.ISDELETED = FALSE
+         AND loc.IS_ACTIVE__C = TRUE
         , TABLE(SPLIT_TO_TABLE(f.value:serial_list::VARCHAR, '','')) s
         WHERE woc.WORK_ORDERID__C = :V_WO_ID
           AND itm.SERIAL_CONTROLLED__C = TRUE
@@ -504,7 +513,8 @@ BEGIN
         PROJECT_ID__C, DIVISION_ID__C,
         UNIT_MATERIAL_COST__C, UNIT_LABOR_COST__C, UNIT_OVERHEAD_COST__C,
         TOTAL_COMPONENT_COST__C, SEQUENCE_NO__C,
-        CREATED_BY__C, CREATED_DATE__C, LAST_MODIFIED_DATE__C, UNIQ_ID__C
+        CREATED_BY__C, CREATED_DATE__C, LAST_MODIFIED_DATE__C, UNIQ_ID__C,
+        TRANSACTION_DATE__C, ISSUE_TYPE__C, ISSUED_BY__C, WORK_ORDER_OPERATION_ID__C
     )
     SELECT
         FALSE,
@@ -533,7 +543,11 @@ BEGIN
         CURRENT_USER(),
         :V_NOW,
         :V_NOW,
-        ''ISS-'' || f.INDEX::VARCHAR || ''-'' || :V_BATCH_KEY
+        ''ISS-'' || f.INDEX::VARCHAR || ''-'' || :V_BATCH_KEY,
+        :P_TRANSACTION_DATE,
+        ''Manual'',
+        CURRENT_USER(),
+        NULL
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_COMPONENTS__C woc
       ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
@@ -541,10 +555,11 @@ BEGIN
      AND woc.ISDELETED = FALSE
     JOIN ITEM__C itm
       ON itm.ID = woc.INVENTORY_ITEMID__C
-    JOIN LOCATION_ID__C loc
+    JOIN LOCATION__C loc
       ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
      AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
      AND loc.ISDELETED = FALSE
+     AND loc.IS_ACTIVE__C = TRUE
     JOIN INVENTORY_ITEM_BY_LOCATION__C ibl
       ON ibl.ITEM_NO__C  = woc.INVENTORY_ITEMID__C
      AND ibl.LOCATION__C = loc.ID
@@ -579,7 +594,8 @@ BEGIN
         PROJECT_ID__C, DIVISION_ID__C,
         UNIT_MATERIAL_COST__C, UNIT_LABOR_COST__C, UNIT_OVERHEAD_COST__C,
         TOTAL_COMPONENT_COST__C, SEQUENCE_NO__C,
-        CREATED_BY__C, CREATED_DATE__C, LAST_MODIFIED_DATE__C, UNIQ_ID__C
+        CREATED_BY__C, CREATED_DATE__C, LAST_MODIFIED_DATE__C, UNIQ_ID__C,
+        TRANSACTION_DATE__C, ISSUE_TYPE__C, ISSUED_BY__C, WORK_ORDER_OPERATION_ID__C
     )
     SELECT
         FALSE,
@@ -613,7 +629,11 @@ BEGIN
         CASE WHEN ROW_NUMBER() OVER (PARTITION BY f.INDEX ORDER BY s.SEQ) = 1
              THEN ''ISS-'' || f.INDEX::VARCHAR || ''-'' || :V_BATCH_KEY
              ELSE ''''
-        END
+        END,
+        :P_TRANSACTION_DATE,
+        ''Manual'',
+        CURRENT_USER(),
+        NULL
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_COMPONENTS__C woc
       ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
@@ -621,10 +641,11 @@ BEGIN
      AND woc.ISDELETED = FALSE
     JOIN ITEM__C itm
       ON itm.ID = woc.INVENTORY_ITEMID__C
-    JOIN LOCATION_ID__C loc
+    JOIN LOCATION__C loc
       ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
      AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
      AND loc.ISDELETED = FALSE
+     AND loc.IS_ACTIVE__C = TRUE
     LEFT JOIN (
         SELECT COMPONENT_ITEM_ID__C,
                NVL(MAX(SEQUENCE_NO__C), 0) AS MAX_SEQ
@@ -659,10 +680,11 @@ BEGIN
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
          AND woc.WORK_ORDERID__C = :V_WO_ID
         JOIN ITEM__C itm ON itm.ID = woc.INVENTORY_ITEMID__C
-        JOIN LOCATION_ID__C loc
+        JOIN LOCATION__C loc
           ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
          AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
          AND loc.ISDELETED = FALSE
+         AND loc.IS_ACTIVE__C = TRUE
         JOIN INVENTORY_ITEM_BY_LOCATION__C inv
           ON inv.ITEM_NO__C  = woc.INVENTORY_ITEMID__C
          AND inv.LOCATION__C = loc.ID
@@ -691,10 +713,11 @@ BEGIN
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
          AND woc.WORK_ORDERID__C = :V_WO_ID
         JOIN ITEM__C itm ON itm.ID = woc.INVENTORY_ITEMID__C
-        JOIN LOCATION_ID__C loc
+        JOIN LOCATION__C loc
           ON UPPER(TRIM(loc.NAME)) = UPPER(TRIM(f.value:location_name::VARCHAR))
          AND loc.DIVISION_ID__C = :V_WO_DIVISION_ID
          AND loc.ISDELETED = FALSE
+         AND loc.IS_ACTIVE__C = TRUE
         , TABLE(SPLIT_TO_TABLE(f.value:serial_list::VARCHAR, '','')) s
         , INVENTORY_ITEM_BY_LOCATION__C ibl
         WHERE ibl.ITEM_NO__C   = woc.INVENTORY_ITEMID__C
@@ -718,11 +741,15 @@ BEGIN
     USING (
         SELECT woc.INVENTORY_ITEMID__C AS ITEM_ID,
                :V_WO_PROJECT_ID        AS PROJECT_ID,
-               SUM(f.value:issue_qty::NUMBER(16,6)) AS TOTAL_ISSUE_QTY
+               SUM(f.value:issue_qty::NUMBER(16,6)) AS TOTAL_ISSUE_QTY,
+               MAX(NVL(istd.STANDARD_TOTAL_COST__C, 0)) AS STD_COST
         FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
         JOIN WORK_ORDER_COMPONENTS__C woc
           ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
          AND woc.WORK_ORDERID__C = :V_WO_ID
+        LEFT JOIN ITEM_STD__C istd
+          ON istd.ITEM_ID__C = woc.INVENTORY_ITEMID__C
+         AND istd.IS_ACTIVE__C = TRUE AND istd.ISDELETED = FALSE
         GROUP BY 1, 2
     ) S
     ON T.ITEM__C = S.ITEM_ID
@@ -730,22 +757,38 @@ BEGIN
        AND T.ISDELETED = FALSE
     WHEN MATCHED THEN
         UPDATE SET
-            ONHAND_QUANTITY__C = NVL(T.ONHAND_QUANTITY__C, 0) - S.TOTAL_ISSUE_QTY,
-            LASTMODIFIEDDATE   = :V_NOW,
-            LASTMODIFIEDBYID   = CURRENT_USER()
+            ONHAND_QUANTITY__C  = NVL(T.ONHAND_QUANTITY__C, 0) - S.TOTAL_ISSUE_QTY,
+            TOTAL_COST_VALUE__C = CASE
+                WHEN :V_COST_METHOD = ''Standard Cost''
+                THEN GREATEST(NVL(T.TOTAL_COST_VALUE__C, 0) - (S.TOTAL_ISSUE_QTY * S.STD_COST), 0)
+                ELSE GREATEST(NVL(T.TOTAL_COST_VALUE__C, 0) - (S.TOTAL_ISSUE_QTY * NVL(T.AVERAGE_COST__C, 0)), 0)
+            END,
+            AVERAGE_COST__C     = CASE
+                WHEN :V_COST_METHOD = ''Standard Cost'' THEN T.AVERAGE_COST__C
+                ELSE T.AVERAGE_COST__C  -- decrement at avg preserves avg
+            END,
+            LAST_COST_UPDATE__C = :V_NOW,
+            LASTMODIFIEDDATE    = :V_NOW,
+            LASTMODIFIEDBYID    = CURRENT_USER()
     WHEN NOT MATCHED THEN
         INSERT (
             ISDELETED, NAME,
             CREATEDDATE, CREATEDBYID,
             LASTMODIFIEDDATE, LASTMODIFIEDBYID, SYSTEMMODSTAMP,
-            ITEM__C, PROJECT__C, ONHAND_QUANTITY__C
+            ITEM__C, PROJECT__C, ONHAND_QUANTITY__C,
+            TOTAL_COST_VALUE__C, AVERAGE_COST__C, LAST_COST_UPDATE__C
         )
         VALUES (
             FALSE,
             ''IP-'' || S.ITEM_ID || ''-'' || S.PROJECT_ID,
             :V_NOW, CURRENT_USER(),
             :V_NOW, CURRENT_USER(), :V_NOW,
-            S.ITEM_ID, S.PROJECT_ID, -1 * S.TOTAL_ISSUE_QTY
+            S.ITEM_ID, S.PROJECT_ID, -1 * S.TOTAL_ISSUE_QTY,
+            CASE WHEN :V_COST_METHOD = ''Standard Cost''
+                 THEN -1 * S.TOTAL_ISSUE_QTY * S.STD_COST ELSE 0 END,
+            CASE WHEN :V_COST_METHOD = ''Standard Cost''
+                 THEN S.STD_COST ELSE 0 END,
+            :V_NOW
         );
 
     /* ════════════════════════════════════════════════════════════
@@ -764,7 +807,8 @@ BEGIN
         PROJECT_ID__C, DIVISION_ID__C, CREATED_BY__C,
         DE_ALLOCATE__C, ALLOCATE__C, ALLOCATED_QUANTITY__C,
         CREATED_DATE__C, LAST_MODIFIED_DATE__C, IS_DELETED__C,
-        WORK_ORDER_COMPONENT_DETAIL_ID__C
+        WORK_ORDER_COMPONENT_DETAIL_ID__C,
+        TRANSACTION_TYPE__C, UNIT_COST__C, TOTAL_COST__C
     )
     SELECT
         FALSE,
@@ -788,7 +832,15 @@ BEGIN
         :V_NOW,
         :V_NOW,
         FALSE,
-        wocd.ID                                             -- FK to first component detail
+        wocd.ID,                                            -- FK to first component detail
+        ''Issue'',
+        (  COALESCE(f.value:unit_material_cost::NUMBER(16,6), 0)
+         + COALESCE(f.value:unit_labor_cost::NUMBER(16,6), 0)
+         + COALESCE(f.value:unit_overhead_cost::NUMBER(16,6), 0)),
+        (  COALESCE(f.value:unit_material_cost::NUMBER(16,6), 0)
+         + COALESCE(f.value:unit_labor_cost::NUMBER(16,6), 0)
+         + COALESCE(f.value:unit_overhead_cost::NUMBER(16,6), 0)
+        ) * f.value:issue_qty::NUMBER(16,6)
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_COMPONENTS__C woc
       ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
@@ -809,12 +861,13 @@ BEGIN
         ACCOUNTING_DATE__C, DIVISION__C, ITEM_ID__C, PROJECT_ID__C,
         TRANSACTION_QUANTITY__C, UNIT_COST__C, EXTENDED_COST__C,
         QTY_IMPACT__C, CREDIT_ACCOUNT__C, DEBIT_ACCOUNT__C,
-        TRANSACTION_ID__C, TRANSACTION_SUB_ID__C
+        TRANSACTION_ID__C, TRANSACTION_SUB_ID__C,
+        LOCATION_ID__C, TRANSACTION_TYPE__C
     )
     SELECT
         FALSE, :V_NOW, CURRENT_USER(),
         :V_NOW, CURRENT_USER(), :V_NOW,
-        :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+        :P_TRANSACTION_DATE,
         :V_WO_DIVISION_ID,
         woc.INVENTORY_ITEMID__C,
         :V_WO_PROJECT_ID,
@@ -830,13 +883,17 @@ BEGIN
         :V_CREDIT_ACCOUNT,
         :V_DEBIT_ACCOUNT,
         ''WOISS'',
-        wocd.UNIQ_ID__C
+        wocd.UNIQ_ID__C,
+        ibl_loc.LOCATION__C,
+        ''Issue''
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_COMPONENTS__C woc
       ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
      AND woc.WORK_ORDERID__C = :V_WO_ID
     JOIN WORK_ORDER_COMPONENT_DETAIL__C wocd
-      ON wocd.UNIQ_ID__C = ''ISS-'' || f.INDEX::VARCHAR || ''-'' || :V_BATCH_KEY;
+      ON wocd.UNIQ_ID__C = ''ISS-'' || f.INDEX::VARCHAR || ''-'' || :V_BATCH_KEY
+    LEFT JOIN INVENTORY_ITEM_BY_LOCATION__C ibl_loc
+      ON ibl_loc.ID = wocd.LOCATION_ID__C;
 
     /* ════════════════════════════════════════════════════════════
        STEP 16 : INSERT GL TRANSACTIONS — Debit (WIP) + Credit (Inv)
@@ -849,14 +906,14 @@ BEGIN
         ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
         DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
         CREATEDDATE, LASTMODIFIEDDATE,
-        ITEMID__C, PROJECT_ID__C
+        ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
     )
     /* ── Debit leg (WIP) ──────────────────────────────── */
     SELECT
         :V_COMPANY_ID,
         :V_WO_DIVISION_ID,
         :V_DEBIT_ACCOUNT,
-        :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+        :P_TRANSACTION_DATE,
         :V_GL_YEAR_ID,
         :V_GL_PERIOD_ID,
         (  COALESCE(f.value:unit_material_cost::NUMBER(16,6), 0)
@@ -866,7 +923,8 @@ BEGIN
         0,
         :V_NOW, :V_NOW,
         woc.INVENTORY_ITEMID__C,
-        :V_WO_PROJECT_ID
+        :V_WO_PROJECT_ID,
+        ''Issue''
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_COMPONENTS__C woc
       ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)
@@ -879,7 +937,7 @@ BEGIN
         :V_COMPANY_ID,
         :V_WO_DIVISION_ID,
         :V_CREDIT_ACCOUNT,
-        :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+        :P_TRANSACTION_DATE,
         :V_GL_YEAR_ID,
         :V_GL_PERIOD_ID,
         0,
@@ -889,7 +947,8 @@ BEGIN
         ) * f.value:issue_qty::NUMBER(16,6),
         :V_NOW, :V_NOW,
         woc.INVENTORY_ITEMID__C,
-        :V_WO_PROJECT_ID
+        :V_WO_PROJECT_ID,
+        ''Issue''
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_COMPONENTS__C woc
       ON (woc.ID = f.value:component_id::VARCHAR OR woc.NAME = f.value:component_id::VARCHAR)

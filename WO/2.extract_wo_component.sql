@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.EXTRACT_WORK_ORDER_COMPONENTS("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_COMPONENT_ITEM_IDS" VARCHAR DEFAULT null)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.EXTRACT_WORK_ORDER_COMPONENTS("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_COMPONENT_ITEM_IDS" VARCHAR DEFAULT null)
 RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -20,6 +20,7 @@ DECLARE
     v_parent_item_active    BOOLEAN;
     v_parent_item_name      VARCHAR;
     v_parent_item_division  VARCHAR;
+    v_parent_item_uom       VARCHAR;
 
     -- Processing variables
     v_component_count       INTEGER DEFAULT 0;
@@ -114,8 +115,8 @@ BEGIN
         );
     END IF;
 
-    SELECT NAME, IS_ACTIVE__C, DIVISION__C
-    INTO :v_parent_item_name, :v_parent_item_active, :v_parent_item_division
+        SELECT NAME, IS_ACTIVE__C, DIVISION__C, STOCK_UOM__C
+        INTO :v_parent_item_name, :v_parent_item_active, :v_parent_item_division, :v_parent_item_uom
     FROM ITEM__C
     WHERE ID        = :v_wo_parent_item_id
       AND ISDELETED = FALSE;
@@ -212,7 +213,11 @@ BEGIN
             WORK_ORDERID__C,
             INVENTORY_ITEMID__C,
             COMPONENT_STATUS__C,
-            REQUIRED_DATE__C
+            REQUIRED_DATE__C,
+            OPERATION_NUMBER__C,
+            BACKFLUSH__C,
+            SCRAP_FACTOR__C,
+            UOM__C
         )
         VALUES (
             FALSE,
@@ -232,7 +237,11 @@ BEGIN
             :v_wo_id,                -- FIX: was v_wo_id
             :v_wo_parent_item_id,    -- FIX: was v_wo_parent_item_id
             :v_wo_status,            -- FIX: was v_wo_status
-            :v_wo_due_date           -- FIX: was v_wo_due_date
+            :v_wo_due_date,          -- FIX: was v_wo_due_date
+            NULL,
+            FALSE,
+            0,
+            :v_parent_item_uom
         );
 
         v_component_count := 1;
@@ -277,7 +286,11 @@ BEGIN
         WORK_ORDERID__C,
         INVENTORY_ITEMID__C,
         COMPONENT_STATUS__C,
-        REQUIRED_DATE__C
+        REQUIRED_DATE__C,
+        OPERATION_NUMBER__C,
+        BACKFLUSH__C,
+        SCRAP_FACTOR__C,
+        UOM__C
     )
     SELECT
         FALSE,
@@ -293,8 +306,8 @@ BEGIN
             CASE WHEN b.IS_QUANTITY_FIXED__C = TRUE
                  THEN b.QUANTITY_PER__C
                  ELSE ((b.QUANTITY_PER__C * :v_wo_qty)
-                         / NULLIF(COALESCE(b.YIELD__C, 100), 0) * 100.0)
-                      * (1 + COALESCE(b.SCRAP__C, 0) / 100.0)
+                                 / NULLIF(COALESCE(b.YIELD_PERCENT__C, 100), 0) * 100.0)
+                             * (1 + COALESCE(b.SCRAP_PERCENT__C, 0) / 100.0)
                       + COALESCE(b.SETUP_QUANTITY__C, 0)
             END
         , 6)),
@@ -303,8 +316,8 @@ BEGIN
             CASE WHEN b.IS_QUANTITY_FIXED__C = TRUE
                  THEN b.QUANTITY_PER__C
                  ELSE ((b.QUANTITY_PER__C * :v_wo_qty)
-                         / NULLIF(COALESCE(b.YIELD__C, 100), 0) * 100.0)
-                      * (1 + COALESCE(b.SCRAP__C, 0) / 100.0)
+                                 / NULLIF(COALESCE(b.YIELD_PERCENT__C, 100), 0) * 100.0)
+                             * (1 + COALESCE(b.SCRAP_PERCENT__C, 0) / 100.0)
                       + COALESCE(b.SETUP_QUANTITY__C, 0)
             END
         , 6)),
@@ -313,22 +326,26 @@ BEGIN
         :v_wo_id,
         b.COMPONENT_ITEM__C,
         :v_wo_status,
-        :v_wo_due_date
+        :v_wo_due_date,
+        b.OPERATION_SEQ__C,
+        FALSE,
+        COALESCE(b.SCRAP_PERCENT__C, 0),
+        b.UOM__C
     FROM BOM__C b
     INNER JOIN ITEM__C i
         ON  i.ID           = b.COMPONENT_ITEM__C
         AND i.ISDELETED    = FALSE
         AND i.IS_ACTIVE__C = TRUE
     WHERE b.PARENT_ITEM__C = :v_wo_parent_item_id
-      AND b.STATUS__C      = ''Active''
+         AND COALESCE(b.IS_ACTIVE__C, TRUE) = TRUE
       AND b.ISDELETED      = FALSE
-      AND (b.FROM_DATE__C IS NULL OR b.FROM_DATE__C::DATE <= :v_wo_due_date)
-      AND (b.TO_DATE__C   IS NULL OR b.TO_DATE__C::DATE   >= :v_wo_due_date)
+         AND (COALESCE(b.EFFECTIVE_DATE__C, b.FROM_DATE__C) IS NULL OR COALESCE(b.EFFECTIVE_DATE__C, b.FROM_DATE__C)::DATE <= :v_wo_due_date)
+         AND (COALESCE(b.OBSOLETE_DATE__C, b.TO_DATE__C)   IS NULL OR COALESCE(b.OBSOLETE_DATE__C, b.TO_DATE__C)::DATE   >= :v_wo_due_date)
       AND (   :v_wo_type != ''Refurbish''
-           OR :P_COMPONENT_ITEM_IDS IS NULL
+             OR NULLIF(TRIM(:P_COMPONENT_ITEM_IDS), '''') IS NULL
            OR ARRAY_CONTAINS(b.COMPONENT_ITEM__C::VARIANT, SPLIT(:P_COMPONENT_ITEM_IDS, '','')))
       AND (   :v_wo_type != ''Disassembly''
-           OR i.ITEM_TYPE__C IN (''Consumable'', ''Auxiliary''));
+             OR COALESCE(i.ITEM_CATEGORY__C, '''') IN (''Consumable'', ''Auxiliary''));
 
     v_component_count := SQLROWCOUNT;
 

@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.TIME_AND_QTY_BOOKING("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_OPERATION_NUMBER" NUMBER(38,0), "P_MFG_USER_IDENTIFIER" VARCHAR, "P_BOOKING_TYPE" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_TIME_ENTRY_METHOD" VARCHAR, "P_HOURS" NUMBER(38,0) DEFAULT null, "P_TIME_IN" TIMESTAMP_NTZ(9) DEFAULT null, "P_TIME_OUT" TIMESTAMP_NTZ(9) DEFAULT null, "P_TIMER_DURATION" NUMBER(38,0) DEFAULT null, "P_QUANTITY" NUMBER(38,0) DEFAULT 0, "P_SETUP_INDICATOR" BOOLEAN DEFAULT FALSE)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.TIME_AND_QTY_BOOKING("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_OPERATION_NUMBER" NUMBER(38,0), "P_MFG_USER_IDENTIFIER" VARCHAR, "P_BOOKING_TYPE" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_TIME_ENTRY_METHOD" VARCHAR, "P_HOURS" NUMBER(38,0) DEFAULT null, "P_TIME_IN" TIMESTAMP_NTZ(9) DEFAULT null, "P_TIME_OUT" TIMESTAMP_NTZ(9) DEFAULT null, "P_TIMER_DURATION" NUMBER(38,0) DEFAULT null, "P_QUANTITY" NUMBER(38,0) DEFAULT 0, "P_SETUP_INDICATOR" BOOLEAN DEFAULT FALSE)
 RETURNS VARCHAR
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -252,8 +252,9 @@ BEGIN
     END IF;
 
     -- ================================================================
-    -- DML OPERATIONS — No partial posting allowed
+    -- DML OPERATIONS
     -- ================================================================
+    BEGIN TRANSACTION;
 
     -- ----------------------------------------------------------------
     -- STEP 6b : CREATE COST TRANSACTION (only when Hours > 0)
@@ -278,7 +279,9 @@ BEGIN
             CREDIT_ACCOUNT__C,
             DEBIT_ACCOUNT__C,
             TRANSACTION_ID__C,
-            TRANSACTION_SUB_ID__C
+            TRANSACTION_SUB_ID__C,
+            LOCATION_ID__C,
+            TRANSACTION_TYPE__C
         )
         VALUES (
             FALSE,
@@ -287,7 +290,7 @@ BEGIN
             CURRENT_TIMESTAMP(),
             :V_MFG_USER_VALID,
             CURRENT_TIMESTAMP(),
-            :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+            :P_TRANSACTION_DATE,
             :v_division_id,
             :V_WO_ITEM_ID,
             :V_WO_PROJECT_ID,
@@ -298,7 +301,9 @@ BEGIN
             :V_CREDIT_ACCOUNT,
             :V_DEBIT_ACCOUNT,
             :V_TRANSACTION_TYPE,
-            NULL
+            NULL,
+            NULL,
+            :P_BOOKING_TYPE
         );
 
         -- ----------------------------------------------------------------
@@ -313,12 +318,12 @@ BEGIN
             ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
             DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
             CREATEDDATE, LASTMODIFIEDDATE,
-            ITEMID__C, PROJECT_ID__C
+            ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
         ) SELECT
             :v_company_id,
             :v_division_id,
             :V_DEBIT_ACCOUNT,
-            :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+            :P_TRANSACTION_DATE,
             :V_GL_YEAR_ID,
             :V_GL_PERIOD_ID,
             :V_DEBIT_AMOUNT,
@@ -326,7 +331,8 @@ BEGIN
             CURRENT_TIMESTAMP(),
             CURRENT_TIMESTAMP(),
             :V_WO_ITEM_ID,
-            :V_WO_PROJECT_ID;
+            :V_WO_PROJECT_ID,
+            :P_BOOKING_TYPE;
 
         -- Credit entry (Clearing)
         INSERT INTO GL_TRANSACTIONS__C (
@@ -334,12 +340,12 @@ BEGIN
             ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
             DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
             CREATEDDATE, LASTMODIFIEDDATE,
-            ITEMID__C, PROJECT_ID__C
+            ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
         ) SELECT
             :v_company_id,
             :v_division_id,
             :V_CREDIT_ACCOUNT,
-            :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+            :P_TRANSACTION_DATE,
             :V_GL_YEAR_ID,
             :V_GL_PERIOD_ID,
             0,
@@ -347,7 +353,8 @@ BEGIN
             CURRENT_TIMESTAMP(),
             CURRENT_TIMESTAMP(),
             :V_WO_ITEM_ID,
-            :V_WO_PROJECT_ID;
+            :V_WO_PROJECT_ID,
+            :P_BOOKING_TYPE;
 
     END IF;
 
@@ -362,6 +369,7 @@ BEGIN
                                         THEN NVL(SETUP_HOUR__C, 0) + :V_HOURS
                                         ELSE SETUP_HOUR__C
                                       END,
+               OPERATION_STATUS__C  = ''In Progress'',
                LASTMODIFIEDDATE     = CURRENT_TIMESTAMP(),
                LASTMODIFIEDBYID     = :V_MFG_USER_VALID,
                SYSTEMMODSTAMP       = CURRENT_TIMESTAMP()
@@ -375,6 +383,7 @@ BEGIN
                                           THEN NVL(SETUP_HOUR__C, 0) + :V_HOURS
                                           ELSE SETUP_HOUR__C
                                         END,
+               OPERATION_STATUS__C    = ''In Progress'',
                LASTMODIFIEDDATE       = CURRENT_TIMESTAMP(),
                LASTMODIFIEDBYID       = :V_MFG_USER_VALID,
                SYSTEMMODSTAMP         = CURRENT_TIMESTAMP()
@@ -453,11 +462,19 @@ BEGIN
         AND :V_OA_QTY_COMPLETED >= NVL(:V_WO_QTY_REQUIRED, 0)) THEN
 
         UPDATE WORK_ORDER_OPERATION__C
-           SET OPERATION_ACTIVE__C = FALSE,
-               LASTMODIFIEDDATE    = CURRENT_TIMESTAMP(),
-               LASTMODIFIEDBYID    = :V_MFG_USER_VALID,
-               SYSTEMMODSTAMP      = CURRENT_TIMESTAMP()
+           SET OPERATION_ACTIVE__C  = FALSE,
+               OPERATION_STATUS__C  = ''Complete'',
+               LASTMODIFIEDDATE     = CURRENT_TIMESTAMP(),
+               LASTMODIFIEDBYID     = :V_MFG_USER_VALID,
+               SYSTEMMODSTAMP       = CURRENT_TIMESTAMP()
          WHERE ID = :V_OP_ID;
+
+        UPDATE WORK_ORDER_OPERATION_ACTUAL__C
+           SET ACTUAL_COMPLETION_DATE__C = :P_TRANSACTION_DATE,
+               LASTMODIFIEDDATE          = CURRENT_TIMESTAMP(),
+               LASTMODIFIEDBYID          = :V_MFG_USER_VALID,
+               SYSTEMMODSTAMP            = CURRENT_TIMESTAMP()
+         WHERE ID = :V_OA_ID;
     END IF;
 
     -- ----------------------------------------------------------------
@@ -469,9 +486,52 @@ BEGIN
            SYSTEMMODSTAMP   = CURRENT_TIMESTAMP()
      WHERE ID = :V_WO_ID;
 
+    -- ----------------------------------------------------------------
+    -- STEP 10B : ACCUMULATE WO COST
+    -- ----------------------------------------------------------------
+    IF (:V_HOURS > 0) THEN
+        MERGE INTO WORK_ORDER_COST__C T
+        USING (SELECT :V_WO_ID AS WO_ID) S
+        ON    T.WORK_ORDER_ID__C = S.WO_ID
+          AND T.ISDELETED = FALSE
+        WHEN MATCHED THEN UPDATE SET
+            LABOR_COST__C   = CASE WHEN :P_BOOKING_TYPE = ''Labor''
+                                   THEN NVL(T.LABOR_COST__C, 0) + :V_EXTENDED_COST
+                                   ELSE T.LABOR_COST__C END,
+            MACHINE_COST__C = CASE WHEN :P_BOOKING_TYPE = ''Machine''
+                                   THEN NVL(T.MACHINE_COST__C, 0) + :V_EXTENDED_COST
+                                   ELSE T.MACHINE_COST__C END,
+            TOTAL_COST__C   = NVL(T.MATERIAL_COST__C, 0)
+                            + CASE WHEN :P_BOOKING_TYPE = ''Labor''
+                                   THEN NVL(T.LABOR_COST__C, 0) + :V_EXTENDED_COST
+                                   ELSE NVL(T.LABOR_COST__C, 0) END
+                            + CASE WHEN :P_BOOKING_TYPE = ''Machine''
+                                   THEN NVL(T.MACHINE_COST__C, 0) + :V_EXTENDED_COST
+                                   ELSE NVL(T.MACHINE_COST__C, 0) END
+                            + NVL(T.OVERHEAD_COST__C, 0),
+            LASTMODIFIEDDATE = CURRENT_TIMESTAMP(),
+            LASTMODIFIEDBYID = :V_MFG_USER_VALID
+        WHEN NOT MATCHED THEN INSERT (
+            ISDELETED, CREATEDDATE, CREATEDBYID,
+            LASTMODIFIEDDATE, LASTMODIFIEDBYID, SYSTEMMODSTAMP,
+            WORK_ORDER_ID__C,
+            LABOR_COST__C, MACHINE_COST__C,
+            MATERIAL_COST__C, OVERHEAD_COST__C, TOTAL_COST__C
+        ) VALUES (
+            FALSE, CURRENT_TIMESTAMP(), :V_MFG_USER_VALID,
+            CURRENT_TIMESTAMP(), :V_MFG_USER_VALID, CURRENT_TIMESTAMP(),
+            :V_WO_ID,
+            CASE WHEN :P_BOOKING_TYPE = ''Labor''   THEN :V_EXTENDED_COST ELSE 0 END,
+            CASE WHEN :P_BOOKING_TYPE = ''Machine'' THEN :V_EXTENDED_COST ELSE 0 END,
+            0, 0, :V_EXTENDED_COST
+        );
+    END IF;
+
     -- ================================================================
     -- SUCCESS RESPONSE
     -- ================================================================
+    COMMIT;
+
     RETURN ''SUCCESS: Time & Quantity Booking completed.''
         || '' | WO: ''           || :V_WO_ID
         || '' | Operation#: ''   || :P_OPERATION_NUMBER
@@ -483,6 +543,7 @@ BEGIN
 
 EXCEPTION
     WHEN OTHER THEN
+        ROLLBACK;
         RETURN ''ERROR: Unexpected failure — '' || SQLERRM;
 END;
 ';

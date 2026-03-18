@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.WORK_ORDER_ISSUE_REVERSAL("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_LINES_JSON" VARCHAR)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.WORK_ORDER_ISSUE_REVERSAL("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_TRANSACTION_DATE" DATE, "P_LINES_JSON" VARCHAR)
 RETURNS VARCHAR
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -36,6 +36,9 @@ DECLARE
     V_PARSED_JSON           VARIANT;
     V_STATUS                VARCHAR;
     V_MESSAGE               VARCHAR;
+
+    /* ── Cost method ─────────────────────────────────── */
+    V_COST_METHOD           VARCHAR;
 
     /* ── Result summary ─────────────────────────────── */
     V_TOTAL_REVERSED_COST   NUMBER(18,2);
@@ -97,8 +100,8 @@ BEGIN
        STEP 3 : RESOLVE COMPANY FROM DIVISION
     ════════════════════════════════════════════════════════════ */
 
-    SELECT COMPANY_ID__C
-    INTO :V_COMPANY_ID
+    SELECT COMPANY_ID__C, COST_METHOD__C
+    INTO :V_COMPANY_ID, :V_COST_METHOD
     FROM DIVISION__C
     WHERE ID = :V_WO_DIVISION_ID;
 
@@ -352,12 +355,23 @@ BEGIN
     USING (
         SELECT wi.COMPONENT_ITEM_ID__C      AS ITEM_ID,
                :V_WO_PROJECT_ID              AS PROJECT_ID,
-               SUM(wi.ISSUED_QUANTITY__C)    AS TOTAL_REV_QTY
+               SUM(wi.ISSUED_QUANTITY__C)    AS TOTAL_REV_QTY,
+               MAX(NVL(istd.STANDARD_TOTAL_COST__C, 0)) AS STD_COST,
+               SUM((  COALESCE(wocd.UNIT_MATERIAL_COST__C, 0)
+                     + COALESCE(wocd.UNIT_LABOR_COST__C, 0)
+                     + COALESCE(wocd.UNIT_OVERHEAD_COST__C, 0)
+                   ) * wi.ISSUED_QUANTITY__C) AS TOTAL_REV_COST
         FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
         JOIN WORK_ORDER_ISSUE__C wi
           ON (wi.ID = f.value:issue_id::VARCHAR OR wi.NAME = f.value:issue_id::VARCHAR)
          AND wi.WORK_ORDER_ID__C = :V_WO_ID
          AND wi.IS_DELETED__C    = FALSE
+        JOIN WORK_ORDER_COMPONENT_DETAIL__C wocd
+          ON wocd.ID = wi.WORK_ORDER_COMPONENT_DETAIL_ID__C
+         AND wocd.ISDELETED = FALSE
+        LEFT JOIN ITEM_STD__C istd
+          ON istd.ITEM_ID__C = wi.COMPONENT_ITEM_ID__C
+         AND istd.IS_ACTIVE__C = TRUE AND istd.ISDELETED = FALSE
         GROUP BY 1, 2
     ) S
     ON T.ITEM__C = S.ITEM_ID
@@ -365,22 +379,43 @@ BEGIN
        AND T.ISDELETED = FALSE
     WHEN MATCHED THEN
         UPDATE SET
-            ONHAND_QUANTITY__C = NVL(T.ONHAND_QUANTITY__C, 0) + S.TOTAL_REV_QTY,
-            LASTMODIFIEDDATE   = :V_NOW,
-            LASTMODIFIEDBYID   = CURRENT_USER()
+            ONHAND_QUANTITY__C  = NVL(T.ONHAND_QUANTITY__C, 0) + S.TOTAL_REV_QTY,
+            TOTAL_COST_VALUE__C = CASE
+                WHEN :V_COST_METHOD = ''Standard Cost''
+                THEN NVL(T.TOTAL_COST_VALUE__C, 0) + (S.TOTAL_REV_QTY * S.STD_COST)
+                ELSE NVL(T.TOTAL_COST_VALUE__C, 0) + S.TOTAL_REV_COST
+            END,
+            AVERAGE_COST__C     = CASE
+                WHEN :V_COST_METHOD = ''Standard Cost'' THEN T.AVERAGE_COST__C
+                WHEN (NVL(T.ONHAND_QUANTITY__C, 0) + S.TOTAL_REV_QTY) > 0
+                THEN (NVL(T.TOTAL_COST_VALUE__C, 0) + S.TOTAL_REV_COST)
+                     / (NVL(T.ONHAND_QUANTITY__C, 0) + S.TOTAL_REV_QTY)
+                ELSE 0
+            END,
+            LAST_COST_UPDATE__C = :V_NOW,
+            LASTMODIFIEDDATE    = :V_NOW,
+            LASTMODIFIEDBYID    = CURRENT_USER()
     WHEN NOT MATCHED THEN
         INSERT (
             ISDELETED, NAME,
             CREATEDDATE, CREATEDBYID,
             LASTMODIFIEDDATE, LASTMODIFIEDBYID, SYSTEMMODSTAMP,
-            ITEM__C, PROJECT__C, ONHAND_QUANTITY__C
+            ITEM__C, PROJECT__C, ONHAND_QUANTITY__C,
+            TOTAL_COST_VALUE__C, AVERAGE_COST__C, LAST_COST_UPDATE__C
         )
         VALUES (
             FALSE,
             ''IP-'' || S.ITEM_ID || ''-'' || S.PROJECT_ID,
             :V_NOW, CURRENT_USER(),
             :V_NOW, CURRENT_USER(), :V_NOW,
-            S.ITEM_ID, S.PROJECT_ID, S.TOTAL_REV_QTY
+            S.ITEM_ID, S.PROJECT_ID, S.TOTAL_REV_QTY,
+            CASE WHEN :V_COST_METHOD = ''Standard Cost''
+                 THEN S.TOTAL_REV_QTY * S.STD_COST ELSE S.TOTAL_REV_COST END,
+            CASE WHEN :V_COST_METHOD = ''Standard Cost''
+                 THEN S.STD_COST
+                 WHEN S.TOTAL_REV_QTY > 0
+                 THEN S.TOTAL_REV_COST / S.TOTAL_REV_QTY ELSE 0 END,
+            :V_NOW
         );
 
     /* ════════════════════════════════════════════════════════════
@@ -398,12 +433,13 @@ BEGIN
         ACCOUNTING_DATE__C, DIVISION__C, ITEM_ID__C, PROJECT_ID__C,
         TRANSACTION_QUANTITY__C, UNIT_COST__C, EXTENDED_COST__C,
         QTY_IMPACT__C, CREDIT_ACCOUNT__C, DEBIT_ACCOUNT__C,
-        TRANSACTION_ID__C, TRANSACTION_SUB_ID__C
+        TRANSACTION_ID__C, TRANSACTION_SUB_ID__C,
+        LOCATION_ID__C, TRANSACTION_TYPE__C
     )
     SELECT
         FALSE, :V_NOW, CURRENT_USER(),
         :V_NOW, CURRENT_USER(), :V_NOW,
-        :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+        :P_TRANSACTION_DATE,
         :V_WO_DIVISION_ID,
         wi.COMPONENT_ITEM_ID__C,
         :V_WO_PROJECT_ID,
@@ -419,7 +455,9 @@ BEGIN
         :V_CREDIT_ACCOUNT,
         :V_DEBIT_ACCOUNT,
         ''WOISSR'',
-        wocd.UNIQ_ID__C
+        wocd.UNIQ_ID__C,
+        wi.LOCATION_ID__C,
+        ''Reversal''
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_ISSUE__C wi
       ON (wi.ID = f.value:issue_id::VARCHAR OR wi.NAME = f.value:issue_id::VARCHAR)
@@ -442,14 +480,14 @@ BEGIN
         ACCOUNTING_DATE__C, GLYEAR__C, GLPERIOD__C,
         DEBIT_AMOUNT__C, CREDIT_AMOUNT__C,
         CREATEDDATE, LASTMODIFIEDDATE,
-        ITEMID__C, PROJECT_ID__C
+        ITEMID__C, PROJECT_ID__C, TRANSACTION_TYPE__C
     )
     /* ── Debit leg (Inventory — material returning) ─── */
     SELECT
         :V_COMPANY_ID,
         :V_WO_DIVISION_ID,
         :V_DEBIT_ACCOUNT,
-        :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+        :P_TRANSACTION_DATE,
         :V_GL_YEAR_ID,
         :V_GL_PERIOD_ID,
         (  COALESCE(wocd.UNIT_MATERIAL_COST__C, 0)
@@ -459,7 +497,8 @@ BEGIN
         0,
         :V_NOW, :V_NOW,
         wi.COMPONENT_ITEM_ID__C,
-        :V_WO_PROJECT_ID
+        :V_WO_PROJECT_ID,
+        ''Reversal''
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_ISSUE__C wi
       ON (wi.ID = f.value:issue_id::VARCHAR OR wi.NAME = f.value:issue_id::VARCHAR)
@@ -476,7 +515,7 @@ BEGIN
         :V_COMPANY_ID,
         :V_WO_DIVISION_ID,
         :V_CREDIT_ACCOUNT,
-        :P_TRANSACTION_DATE::TIMESTAMP_NTZ,
+        :P_TRANSACTION_DATE,
         :V_GL_YEAR_ID,
         :V_GL_PERIOD_ID,
         0,
@@ -486,7 +525,8 @@ BEGIN
         ) * wi.ISSUED_QUANTITY__C,
         :V_NOW, :V_NOW,
         wi.COMPONENT_ITEM_ID__C,
-        :V_WO_PROJECT_ID
+        :V_WO_PROJECT_ID,
+        ''Reversal''
     FROM TABLE(FLATTEN(input => TRY_PARSE_JSON(:P_LINES_JSON))) f
     JOIN WORK_ORDER_ISSUE__C wi
       ON (wi.ID = f.value:issue_id::VARCHAR OR wi.NAME = f.value:issue_id::VARCHAR)

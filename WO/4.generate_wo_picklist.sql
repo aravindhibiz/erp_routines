@@ -1,4 +1,4 @@
-CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.PUBLIC.GENERATE_WORK_ORDER_PICKLIST("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_INCLUDE_BACKFLUSH_COMPONENTS" BOOLEAN DEFAULT FALSE)
+CREATE OR REPLACE PROCEDURE SNOWFLAKE_LEARNING_DB.SANJAY.GENERATE_WORK_ORDER_PICKLIST("P_WORK_ORDER_IDENTIFIER" VARCHAR, "P_INCLUDE_BACKFLUSH_COMPONENTS" BOOLEAN DEFAULT FALSE)
 RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
@@ -42,14 +42,16 @@ DECLARE
     v_exists                INTEGER DEFAULT 0;
 
     -- Row-level variables for component loop
+    v_comp_row_id          VARCHAR;
     v_comp_item_id          VARCHAR;
     v_comp_qty_required     NUMBER(16,6);
     v_comp_qty_issued       NUMBER(16,6);
     v_comp_name             VARCHAR;
     v_comp_status           VARCHAR;
+    v_comp_backflush        BOOLEAN;
     v_lot_controlled        BOOLEAN;
     v_serial_controlled     BOOLEAN;
-    v_item_type             VARCHAR;
+    v_item_category         VARCHAR;
     v_item_active           BOOLEAN;
 
     -- Pick quantity
@@ -81,11 +83,13 @@ DECLARE
     -- =========================================================================
     c_components CURSOR FOR
         SELECT 
+                        ID,
             INVENTORY_ITEMID__C,
             QTY_REQUIRED__C,
             QUANTITY_ISSUED__C,
             NAME,
-            COMPONENT_STATUS__C
+                        COMPONENT_STATUS__C,
+                        COALESCE(BACKFLUSH__C, FALSE) AS BACKFLUSH__C
         FROM WORK_ORDER_COMPONENTS__C
         WHERE WORK_ORDERID__C = ?
           AND ISDELETED = FALSE
@@ -370,12 +374,6 @@ BEGIN
         FROM PICKLIST_HEADER__C
         WHERE UNIQ_ID__C = :v_picklist_uniq_id;
           
-        SELECT COUNT(*)
-        INTO :v_exists
-        FROM ITEM__C
-        WHERE ID = :v_comp_item_id
-          AND ISDELETED = FALSE;
-          
     -- =========================================================================
     -- [FIX-15] Open component cursor with USING — bind v_wo_id to ?
     -- =========================================================================
@@ -383,7 +381,9 @@ BEGIN
 
     FOR comp_rec IN c_components DO
 
+                v_comp_row_id       := comp_rec.ID;
         v_comp_item_id      := comp_rec.INVENTORY_ITEMID__C;
+                v_comp_backflush    := comp_rec.BACKFLUSH__C;
 
         -- Check component item exists
         SELECT COUNT(*)
@@ -402,8 +402,8 @@ BEGIN
         v_comp_status       := comp_rec.COMPONENT_STATUS__C;
 
         -- Fetch item attributes separately
-        SELECT LOT_CONTROLLED__C, SERIAL_CONTROLLED__C, ITEM_TYPE__C, IS_ACTIVE__C
-        INTO :v_lot_controlled, :v_serial_controlled, :v_item_type, :v_item_active
+                SELECT LOT_CONTROLLED__C, SERIAL_CONTROLLED__C, ITEM_CATEGORY__C, IS_ACTIVE__C
+                INTO :v_lot_controlled, :v_serial_controlled, :v_item_category, :v_item_active
         FROM ITEM__C
         WHERE ID        = :v_comp_item_id
           AND ISDELETED = FALSE;
@@ -420,6 +420,14 @@ BEGIN
                 v_skipped_inactive_names := v_skipped_inactive_names || '', '';
             END IF;
             v_skipped_inactive_names := v_skipped_inactive_names || v_comp_name;
+            CONTINUE;
+        END IF;
+
+        -- =================================================================
+        -- Filter: Exclude backflush components unless explicitly requested
+        -- =================================================================
+        IF (COALESCE(:P_INCLUDE_BACKFLUSH_COMPONENTS, FALSE) = FALSE
+            AND COALESCE(v_comp_backflush, FALSE) = TRUE) THEN
             CONTINUE;
         END IF;
 
@@ -441,7 +449,7 @@ BEGIN
         -- Filter: Disassembly WO — consumable / auxiliary only
         -- =================================================================
         IF (v_wo_type = ''Disassembly'') THEN
-            IF (v_item_type NOT IN (''Consumable'', ''Auxiliary'')) THEN
+            IF (v_item_category NOT IN (''Consumable'', ''Auxiliary'')) THEN
                 CONTINUE;
             END IF;
         END IF;
@@ -505,6 +513,7 @@ BEGIN
                 SYSTEMMODSTAMP,
                 PICKLIST_ID__C,
                 COMPONENT_ITEM_ID__C,
+                WORK_ORDER_COMPONENT_ID__C,
                 PICK_QUANTITY__C,
                 INVENTORY_LOCATION_ID__C,
                 LOT_REQUIRED__C,
@@ -521,6 +530,7 @@ BEGIN
                 :v_now,
                 :v_picklist_header_id,
                 :v_comp_item_id,
+                :v_comp_row_id,
                 :v_line_pick_qty,
                 :v_inv_loc_id,
                 :v_lot_controlled,
@@ -553,6 +563,7 @@ BEGIN
                 SYSTEMMODSTAMP,
                 PICKLIST_ID__C,
                 COMPONENT_ITEM_ID__C,
+                WORK_ORDER_COMPONENT_ID__C,
                 PICK_QUANTITY__C,
                 INVENTORY_LOCATION_ID__C,
                 LOT_REQUIRED__C,
@@ -569,6 +580,7 @@ BEGIN
                 :v_now,
                 :v_picklist_header_id,
                 :v_comp_item_id,
+                :v_comp_row_id,
                 :v_pick_remaining,
                 NULL,
                 :v_lot_controlled,
